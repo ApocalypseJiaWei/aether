@@ -399,9 +399,8 @@ func (call *Call) Close() error {
 
 	if call.pool != nil {
 		call.pool.release(call.conn)
-	} else {
-		call.conn.removeCall()
 	}
+	call.conn.removeCall() // always decrement active count
 
 	return nil
 }
