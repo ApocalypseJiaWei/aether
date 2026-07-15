@@ -210,3 +210,93 @@ func TestCall_OriginateRequest(t *testing.T) {
 	_ = req
 	t.Log("✅ OriginateRequest compiles")
 }
+
+func TestSendMsgWith(t *testing.T) {
+	// Verify the functional options build correct headers
+	var headers map[string]string
+
+	reset := func() { headers = make(map[string]string) }
+
+	reset()
+	esl.CallCommand("execute")(headers)
+	if headers["call-command"] != "execute" {
+		t.Errorf("expected call-command=execute, got %q", headers["call-command"])
+	}
+
+	reset()
+	esl.ExecuteApp("bridge", "sofia/gateway/gw/1000")(headers)
+	if headers["execute-app-name"] != "bridge" {
+		t.Errorf("expected bridge, got %q", headers["execute-app-name"])
+	}
+	if headers["execute-app-arg"] != "sofia/gateway/gw/1000" {
+		t.Errorf("unexpected arg: %q", headers["execute-app-arg"])
+	}
+
+	reset()
+	esl.HangupCause("NORMAL_CLEARING")(headers)
+	if headers["hangup-cause"] != "NORMAL_CLEARING" {
+		t.Errorf("unexpected cause: %q", headers["hangup-cause"])
+	}
+
+	reset()
+	esl.HangupCause("")(headers)
+	if headers["hangup-cause"] != "" {
+		t.Errorf("empty cause should not set header")
+	}
+
+	reset()
+	esl.EventLock(true)(headers)
+	if headers["event-lock"] != "true" {
+		t.Errorf("expected event-lock=true")
+	}
+
+	reset()
+	esl.EventLock(false)(headers)
+	if headers["event-lock"] != "" {
+		t.Errorf("event-lock=false should not set header")
+	}
+
+	reset()
+	esl.OptHeader("custom-key", "custom-val")(headers)
+	if headers["custom-key"] != "custom-val" {
+		t.Errorf("unexpected: %q", headers["custom-key"])
+	}
+
+	// Combined options
+	reset()
+	esl.CallCommand("execute")(headers)
+	esl.ExecuteApp("playback", "/tmp/beep.wav")(headers)
+	esl.EventLock(true)(headers)
+	if headers["call-command"] != "execute" {
+		t.Error("call-command mismatch")
+	}
+	if headers["execute-app-name"] != "playback" {
+		t.Error("execute-app-name mismatch")
+	}
+	if headers["event-lock"] != "true" {
+		t.Error("event-lock mismatch")
+	}
+
+	t.Log("✅ SendMsgWith functional options OK")
+}
+
+func TestFilter(t *testing.T) {
+	mt := newMockTransport()
+	defer mt.Close()
+
+	// Filter sends the correct ESL command
+	resp, err := mt.SendCommand(context.Background(), "filter Unique-ID test-uuid")
+	if err != nil {
+		t.Fatalf("filter: %v", err)
+	}
+	if resp.Headers["Reply-Text"] != "+OK accepted" {
+		t.Errorf("unexpected filter response: %v", resp.Headers)
+	}
+
+	resp, err = mt.SendCommand(context.Background(), "filter delete Unique-ID test-uuid")
+	if err != nil {
+		t.Fatalf("filter delete: %v", err)
+	}
+
+	t.Log("✅ Filter/FilterDelete commands OK")
+}

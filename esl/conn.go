@@ -125,6 +125,25 @@ func (c *Conn) NewCall(ctx context.Context) *Call {
 	return c.newCall(ctx)
 }
 
+// Filter adds a server-side event filter on this connection.
+//
+// Only events matching the header=value pair will be received.
+// Call FilterDelete to remove it.
+//
+// Example:
+//
+//	conn.Filter(ctx, "Unique-ID", "d29a070f-40ff-43d8-8b9d-d369b2389dfe")
+func (c *Conn) Filter(ctx context.Context, header, value string) error {
+	_, err := c.sendCommand(ctx, "filter "+header+" "+value)
+	return err
+}
+
+// FilterDelete removes a previously set event filter.
+func (c *Conn) FilterDelete(ctx context.Context, header, value string) error {
+	_, err := c.sendCommand(ctx, "filter delete "+header+" "+value)
+	return err
+}
+
 // newCall creates a Call on this Conn without any pool tracking.
 // Internal use only.
 func (c *Conn) newCall(ctx context.Context) *Call {
