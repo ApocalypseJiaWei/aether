@@ -151,6 +151,14 @@ func (call *Call) Originate(ctx context.Context, req OriginateRequest) error {
 	return nil
 }
 
+// BindUUID associates this Call with a UUID, starting event reception.
+//
+// Use when you've pre-generated a UUID (e.g. for outbound socket).
+// Originate() calls this internally.
+func (call *Call) BindUUID(uuid string) {
+	call.bind(uuid)
+}
+
 // bind subscribes to Conn events for this Call's UUID.
 func (call *Call) bind(uuid string) {
 	ch, unsub := call.conn.subscribe(uuid)

@@ -63,6 +63,24 @@ type ReconnectConfig struct {
 	MaxDelay     Duration // max retry delay (default 5s)
 }
 
+// NewConn creates a Conn backed by an arbitrary Transport.
+//
+// This is primarily for testing with mock transports. For production,
+// use Dial or Pool.
+func NewConn(tr transport.Transport) *Conn {
+	tctx, cancel := context.WithCancel(context.Background())
+	c := &Conn{
+		tr:          tr,
+		subscribers: make(map[string]*subscription),
+		later:       make(map[string]*Event, 64),
+		ctx:         tctx,
+		cancel:      cancel,
+	}
+	c.wg.Add(1)
+	go c.eventLoop()
+	return c
+}
+
 // Dial connects to FreeSWITCH and returns a Conn.
 //
 // This is the low-level entry point. Most users should use Pool instead.
