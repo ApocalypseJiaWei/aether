@@ -235,10 +235,12 @@ func (c *Conn) eventLoop() {
 		ev := &Event{RawResponse: raw}
 
 		// Dispatch keys: Unique-ID → Caller-Unique-ID → Job-UUID
+		// Use HeaderCI for case-insensitive matching (FreeSWITCH versions
+		// send Job-UUID sometimes as "Job-Uuid" with lowercase 'u').
 		keys := []string{
-			raw.Header("Unique-ID"),
-			raw.Header("Caller-Unique-ID"),
-			raw.Header("Job-UUID"),
+			raw.HeaderCI("Unique-ID"),
+			raw.HeaderCI("Caller-Unique-ID"),
+			raw.HeaderCI("Job-UUID"),
 		}
 
 		dispatched := false

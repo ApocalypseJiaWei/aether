@@ -362,10 +362,7 @@ func (call *Call) BGAPI(ctx context.Context, cmd string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	jobUUID := resp.Header("Job-UUID")
-	if jobUUID == "" {
-		jobUUID = resp.Header("Job-Uuid")
-	}
+	jobUUID := resp.HeaderCI("Job-UUID")
 	if jobUUID == "" {
 		return "", fmt.Errorf("esl: bgapi did not return Job-UUID: %s", resp.Body)
 	}
