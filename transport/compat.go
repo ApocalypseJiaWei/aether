@@ -41,8 +41,8 @@ func (e *Event) Sequence() int {
 	return 0
 }
 
-// Get returns the header value for key.
-func (e *Event) Get(key string) string { return e.Header(key) }
+// Get returns the header value for key (case-insensitive).
+func (e *Event) Get(key string) string { return e.HeaderCI(key) }
 
 // GetInt returns the header value for key as int.
 func (e *Event) GetInt(key string) (int, error) {

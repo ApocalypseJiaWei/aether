@@ -21,8 +21,8 @@ type Event struct {
 // Name returns the Event-Name header value.
 func (e *Event) Name() string { return e.Header("Event-Name") }
 
-// Get returns a header value by key.
-func (e *Event) Get(key string) string { return e.Header(key) }
+// Get returns a header value by key (case-insensitive matching).
+func (e *Event) Get(key string) string { return e.HeaderCI(key) }
 
 // GetInt returns a header value parsed as int, or an error.
 func (e *Event) GetInt(key string) (int, error) {
