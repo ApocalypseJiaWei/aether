@@ -17,6 +17,8 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/textproto"
+	"strings"
 	"time"
 )
 
@@ -142,18 +144,51 @@ func (r *RawResponse) Header(key string) string {
 	return r.Headers[key]
 }
 
+// HeaderCI returns the value for key with case-insensitive matching.
+// It checks key directly, then key with the first letter of each segment
+// uppercased (canonical MIME form).
+//
+// ESL header names have inconsistent casing across FreeSWITCH versions.
+// For example, `Job-UUID` is sometimes sent as `Job-Uuid`.
+func (r *RawResponse) HeaderCI(key string) string {
+	if v, ok := r.Headers[key]; ok {
+		return v
+	}
+	// Try canonical MIME form (Title-Case)
+	ckey := textproto.CanonicalMIMEHeaderKey(key)
+	if v, ok := r.Headers[ckey]; ok {
+		return v
+	}
+	// Try all-lowercase, all-uppercase, and swapped case
+	if ckey != key {
+		if v, ok := r.Headers[strings.ToLower(key)]; ok {
+			return v
+		}
+		if v, ok := r.Headers[strings.ToUpper(key)]; ok {
+			return v
+		}
+	}
+	return ""
+}
+
 // IsError returns true if the response indicates an error.
 func (r *RawResponse) IsError() bool {
 	if len(r.Body) >= 4 && r.Body[:4] == "-ERR" {
 		return true
 	}
-	if reply := r.Header("Reply-Text"); len(reply) > 0 && reply[0] == '-' {
+	if reply := r.HeaderCI("Reply-Text"); len(reply) > 0 && reply[0] == '-' {
 		return true
 	}
 	return false
 }
 
 // ─── 通用错误 ─────────────────────────────────────────────────────────────────
+
+// Logger is the logging interface for diagnostic output.
+// Compatible with log.Logger, zap, zerolog, etc.
+type Logger interface {
+	Printf(format string, args ...any)
+}
 
 var (
 	ErrClosed       = errors.New("transport closed")

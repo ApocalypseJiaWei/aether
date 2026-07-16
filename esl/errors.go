@@ -1,0 +1,53 @@
+package esl
+
+import "errors"
+
+// Sentinel errors returned by the esl package.
+var (
+	// ErrPoolClosed is returned when operating on a closed Pool.
+	ErrPoolClosed = errors.New("esl: pool closed")
+
+	// ErrPoolFull is returned when the pool has reached MaxCalls and
+	// AcquireTimeout is exceeded.
+	ErrPoolFull = errors.New("esl: pool full")
+
+	// ErrCallClosed is returned when operating on a closed Call.
+	ErrCallClosed = errors.New("esl: call closed")
+
+	// ErrConnClosed is returned when the underlying connection is closed.
+	ErrConnClosed = errors.New("esl: connection closed")
+
+	// ErrNoAnswer is returned when a call was not answered within the timeout.
+	ErrNoAnswer = errors.New("esl: no answer")
+)
+
+// OriginateError is returned when originate fails.
+type OriginateError struct {
+	UUID   string
+	Reason string
+}
+
+func (e *OriginateError) Error() string {
+	if e.UUID != "" {
+		return "esl: originate " + e.UUID + " failed: " + e.Reason
+	}
+	return "esl: originate failed: " + e.Reason
+}
+
+// HangupInfo contains details about a call hangup.
+type HangupInfo struct {
+	Cause    string // Hangup-Cause header
+	Q850     string // variable_proto_specific_hangup_cause
+	SipTerm  string // variable_sip_hangup_disposition
+	Duration int    // variable_duration seconds
+	BillSec  int    // variable_billsec seconds
+}
+
+// FromEvent populates HangupInfo from a CHANNEL_HANGUP_COMPLETE event.
+func (h *HangupInfo) FromEvent(ev *Event) {
+	h.Cause = ev.Get("Hangup-Cause")
+	h.Q850 = ev.Get("variable_proto_specific_hangup_cause")
+	h.SipTerm = ev.Get("variable_sip_hangup_disposition")
+	h.Duration, _ = ev.GetInt("variable_duration")
+	h.BillSec, _ = ev.GetInt("variable_billsec")
+}

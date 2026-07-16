@@ -41,8 +41,8 @@ func (e *Event) Sequence() int {
 	return 0
 }
 
-// Get returns the header value for key.
-func (e *Event) Get(key string) string { return e.Header(key) }
+// Get returns the header value for key (case-insensitive).
+func (e *Event) Get(key string) string { return e.HeaderCI(key) }
 
 // GetInt returns the header value for key as int.
 func (e *Event) GetInt(key string) (int, error) {
@@ -78,23 +78,40 @@ func (e *Event) MarshalJSON() ([]byte, error) {
 
 // ─── Legacy adapter for eventsocket.go API ────────────────────────────────────
 
+// hasRemoteAddr is an optional interface that transports can implement
+// to expose their remote address.
+type hasRemoteAddr interface {
+	RemoteAddr() string
+}
+
 // LegacyConn wraps a Transport to provide the eventsocket.go Connection API.
 //
 // This allows existing code using Connection.Send(), Connection.SendMsg(),
 // Connection.ReadEvent(), etc. to work with the new Transport.
 type LegacyConn struct {
 	Transport
+	remoteAddr   string
 	legacyCmdCh chan *Event
 	legacyAPICh chan *Event
 }
 
 // NewLegacyConn wraps a Transport for legacy compatibility.
 func NewLegacyConn(t Transport) *LegacyConn {
+	addr := ""
+	if ra, ok := t.(hasRemoteAddr); ok {
+		addr = ra.RemoteAddr()
+	}
 	return &LegacyConn{
 		Transport:    t,
+		remoteAddr:   addr,
 		legacyCmdCh:  make(chan *Event),
 		legacyAPICh:  make(chan *Event),
 	}
+}
+
+// RemoteAddr returns the remote address of the underlying connection.
+func (c *LegacyConn) RemoteAddr() string {
+	return c.remoteAddr
 }
 
 // Send sends a command and returns the response as a legacy Event.
@@ -147,11 +164,6 @@ func (c *LegacyConn) ExecuteUUID(uuid, app, arg string) (*Event, error) {
 // Close closes the transport. Legacy compatibility.
 func (c *LegacyConn) Close() {
 	c.Transport.Close()
-}
-
-// RemoteAddr returns the remote address. Legacy compatibility.
-func (c *LegacyConn) RemoteAddr() string {
-	return "" // Not directly available from Transport interface
 }
 
 func buildSendMsg(uuid string, headers map[string]string, body string) string {

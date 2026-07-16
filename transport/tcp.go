@@ -48,6 +48,9 @@ type TCPTransport struct {
 	writeMu      sync.Mutex
 	pendingStale atomic.Bool // true when a timed-out SendCommand left a stale response
 
+	// ── logging ──
+	log Logger
+
 	// ── lifecycle ──
 	ctx          context.Context
 	cancel       context.CancelFunc
@@ -76,6 +79,9 @@ type TCPConfig struct {
 
 	// BufferSize is the socket read buffer in bytes (default 64KB).
 	BufferSize int
+
+	// Logger for diagnostic output (optional).
+	Logger Logger
 }
 
 // DialTCP creates a new TCPTransport and connects to addr.
@@ -112,6 +118,7 @@ func DialTCP(ctx context.Context, addr, password string, cfg *TCPConfig) (*TCPTr
 		addr:         addr,
 		password:     password,
 		eventBufSize: cfg.EventBufSize,
+		log:          cfg.Logger,
 	}
 	t.textReader = textproto.NewReader(t.reader)
 	t.alive.Store(true)
@@ -277,6 +284,16 @@ func (t *TCPTransport) IsAlive() bool {
 	return t.alive.Load()
 }
 
+// RemoteAddr returns the remote address of the underlying TCP connection.
+func (t *TCPTransport) RemoteAddr() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.conn != nil {
+		return t.conn.RemoteAddr().String()
+	}
+	return ""
+}
+
 // ─── ReconnectableTransport ───────────────────────────────────────────────────
 
 // EnableReconnect enables automatic reconnection.
@@ -373,6 +390,9 @@ func (t *TCPTransport) dispatchSafe(ch chan<- *RawResponse, resp *RawResponse) {
 	case ch <- resp:
 	default:
 		// For buffered channels only: drop oldest to make room
+		if t.log != nil {
+			t.log.Printf("transport: event channel full, dropping event (content-type=%s)", resp.ContentType)
+		}
 	}
 }
 
@@ -497,6 +517,16 @@ func (t *TCPTransport) reconnect() error {
 		t.alive.Store(false)
 		return err
 	}
+
+	// Drain stale errors from the old connection
+	for {
+		select {
+		case <-t.errCh:
+		default:
+			goto doneDrain
+		}
+	}
+doneDrain:
 
 	// Create new sync channel for new readLoop
 	t.readLoopDone = make(chan struct{})
