@@ -325,16 +325,16 @@ func (call *Call) sendMsg(ctx context.Context, headers map[string]string, body s
 	var sb strings.Builder
 	sb.WriteString("sendmsg ")
 	sb.WriteString(call.uuid)
-	sb.WriteString("\n")
+	sb.WriteString("\r\n")
 	for k, v := range headers {
 		sb.WriteString(k)
 		sb.WriteString(": ")
 		sb.WriteString(v)
-		sb.WriteString("\n")
+		sb.WriteString("\r\n")
 	}
 	if body != "" {
 		// Content-Length header must be set by caller if body is non-empty
-		sb.WriteString("\n")
+		sb.WriteString("\r\n")
 		sb.WriteString(body)
 	}
 	_, err := call.conn.sendCommand(ctx, sb.String())
