@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/ApocalypseJiaWei/aether/transport"
 )
@@ -28,14 +29,17 @@ type Pool struct {
 	config PoolConfig
 
 	mu    sync.Mutex
-	conns []*Conn    // active connections
-	rr    uint64     // round-robin counter
-	idx   int        // current index for acquire
+	conns []*Conn // active connections
+	idx   int     // current index for acquire
 
 	closed atomic.Bool
 
 	// Semaphore for global call limit
 	sem chan struct{}
+
+	// connAvailable is signalled when a call is released, waking up
+	// acquire() when all connections are at capacity.
+	connAvailable chan struct{}
 }
 
 // PoolConfig configures a Pool.
@@ -84,9 +88,10 @@ func NewPool(ctx context.Context, cfg PoolConfig) (*Pool, error) {
 	}
 
 	pool := &Pool{
-		config: cfg,
-		conns:  make([]*Conn, 0, cfg.Size),
-		sem:    make(chan struct{}, cfg.Size*cfg.MaxCallsPerConn),
+		config:        cfg,
+		conns:         make([]*Conn, 0, cfg.Size),
+		sem:           make(chan struct{}, cfg.Size*cfg.MaxCallsPerConn),
+		connAvailable: make(chan struct{}, 1),
 	}
 
 	// Connect all TCP connections
@@ -108,6 +113,50 @@ func NewPool(ctx context.Context, cfg PoolConfig) (*Pool, error) {
 	return pool, nil
 }
 
+// acquire picks a connection using round-robin.
+// When all connections are at capacity, it blocks until one becomes available
+// or ctx is cancelled.
+func (p *Pool) acquire(ctx context.Context) *Conn {
+	for {
+		p.mu.Lock()
+		if len(p.conns) == 0 {
+			p.mu.Unlock()
+			return nil
+		}
+
+		// Try each connection once
+		for i := 0; i < len(p.conns); i++ {
+			idx := (p.idx + i) % len(p.conns)
+			conn := p.conns[idx]
+			if conn.callsActive.Load() < int64(p.config.MaxCallsPerConn) {
+				p.idx = (idx + 1) % len(p.conns)
+				p.mu.Unlock()
+				return conn
+			}
+		}
+		p.mu.Unlock()
+
+		// All connections at capacity — wait for a release
+		select {
+		case <-p.connAvailable:
+			continue
+		case <-ctx.Done():
+			return nil
+		}
+	}
+}
+
+// release returns a connection slot to the pool. Called by Call.Close().
+// release returns a connection slot to the pool. Called by Call.Close().
+func (p *Pool) release(conn *Conn) {
+	<-p.sem
+	// Signal that a slot is available on this connection
+	select {
+	case p.connAvailable <- struct{}{}:
+	default:
+	}
+}
+
 // NewCall creates a new Call from the pool.
 //
 // Returns ErrPoolClosed if the pool has been shut down.
@@ -124,7 +173,7 @@ func (p *Pool) NewCall(ctx context.Context) (*Call, error) {
 		return nil, ctx.Err()
 	}
 
-	// Round-robin pick a connection
+	// Round-robin pick a connection (waits if all at capacity)
 	conn := p.acquire(ctx)
 	if conn == nil {
 		<-p.sem // release on failure
@@ -144,42 +193,61 @@ func (p *Pool) NewCall(ctx context.Context) (*Call, error) {
 	return call, nil
 }
 
-// acquire picks a connection using round-robin.
-func (p *Pool) acquire(ctx context.Context) *Conn {
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
-	if len(p.conns) == 0 {
-		return nil
-	}
-
-	// Try each connection once
-	for i := 0; i < len(p.conns); i++ {
-		idx := (p.idx + i) % len(p.conns)
-		conn := p.conns[idx]
-		if conn.callsActive.Load() < int64(p.config.MaxCallsPerConn) {
-			p.idx = (idx + 1) % len(p.conns) // advance for next call
-			return conn
-		}
-	}
-
-	// All connections at capacity — fall back to first (it'll accept via semaphore)
-	idx := p.idx
-	p.idx = (p.idx + 1) % len(p.conns)
-	return p.conns[idx]
-}
-
-// release returns a connection slot to the pool. Called by Call.Close().
-func (p *Pool) release(conn *Conn) {
-	<-p.sem
-}
-
 // Close shuts down all connections and the pool.
+//
+// Close is immediate: it does not wait for active calls to complete.
+// Use Shutdown for graceful draining.
 func (p *Pool) Close() error {
 	if !p.closed.CompareAndSwap(false, true) {
 		return nil
 	}
 
+	p.mu.Lock()
+	conns := p.conns
+	p.conns = nil
+	p.mu.Unlock()
+
+	for _, conn := range conns {
+		conn.Close()
+	}
+
+	return nil
+}
+
+// Shutdown gracefully shuts down the pool: it prevents new calls and waits
+// for all active calls to complete before closing connections.
+//
+// If ctx is cancelled before draining completes, remaining connections are
+// closed immediately (same as Close).
+func (p *Pool) Shutdown(ctx context.Context) error {
+	if !p.closed.CompareAndSwap(false, true) {
+		return nil
+	}
+
+	// Wait for all active calls to complete (poll with 50ms interval)
+	for {
+		allDone := true
+		p.mu.Lock()
+		for _, conn := range p.conns {
+			if conn.callsActive.Load() > 0 {
+				allDone = false
+				break
+			}
+		}
+		p.mu.Unlock()
+
+		if allDone {
+			break
+		}
+
+		select {
+		case <-ctx.Done():
+			goto closeConns
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+
+closeConns:
 	p.mu.Lock()
 	conns := p.conns
 	p.conns = nil

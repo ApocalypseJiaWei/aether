@@ -155,6 +155,12 @@ func (r *RawResponse) IsError() bool {
 
 // ─── 通用错误 ─────────────────────────────────────────────────────────────────
 
+// Logger is the logging interface for diagnostic output.
+// Compatible with log.Logger, zap, zerolog, etc.
+type Logger interface {
+	Printf(format string, args ...any)
+}
+
 var (
 	ErrClosed       = errors.New("transport closed")
 	ErrNotConnected = errors.New("not connected")

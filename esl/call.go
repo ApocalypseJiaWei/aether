@@ -376,7 +376,21 @@ func (call *Call) BGAPI(ctx context.Context, cmd string) (string, error) {
 
 // Events returns the Call's isolated event channel.
 //
-// The channel is NOT closed on Call.Close(). Use ctx.Done() to stop reading.
+// The channel is NOT closed on Call.Close(). The goroutine that feeds it
+// exits when the Call's context is cancelled. Use the Call's context or
+// a select with ctx.Done() to stop reading — a bare for-range will block
+// forever after Close().
+//
+//	// Correct usage:
+//	for {
+//	    select {
+//	    case ev, ok := <-call.Events():
+//	        if !ok { return }
+//	        // process ev
+//	    case <-ctx.Done():
+//	        return
+//	    }
+//	}
 func (call *Call) Events() <-chan *Event {
 	return call.events
 }
