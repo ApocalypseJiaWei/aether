@@ -213,18 +213,19 @@ func TestCall_OriginateRequest(t *testing.T) {
 
 func TestSendMsgWith(t *testing.T) {
 	// Verify the functional options build correct headers
-	var headers map[string]string
+	headers := make(map[string]string)
+	var body string
 
-	reset := func() { headers = make(map[string]string) }
+	reset := func() { headers = make(map[string]string); body = "" }
 
 	reset()
-	esl.CallCommand("execute")(headers)
+	esl.CallCommand("execute")(headers, &body)
 	if headers["call-command"] != "execute" {
 		t.Errorf("expected call-command=execute, got %q", headers["call-command"])
 	}
 
 	reset()
-	esl.ExecuteApp("bridge", "sofia/gateway/gw/1000")(headers)
+	esl.ExecuteApp("bridge", "sofia/gateway/gw/1000")(headers, &body)
 	if headers["execute-app-name"] != "bridge" {
 		t.Errorf("expected bridge, got %q", headers["execute-app-name"])
 	}
@@ -233,40 +234,41 @@ func TestSendMsgWith(t *testing.T) {
 	}
 
 	reset()
-	esl.HangupCause("NORMAL_CLEARING")(headers)
+	esl.HangupCause("NORMAL_CLEARING")(headers, &body)
 	if headers["hangup-cause"] != "NORMAL_CLEARING" {
 		t.Errorf("unexpected cause: %q", headers["hangup-cause"])
 	}
 
 	reset()
-	esl.HangupCause("")(headers)
+	esl.HangupCause("")(headers, &body)
+	// empty cause should not set header — but HangupCause always sets call-command
 	if headers["hangup-cause"] != "" {
-		t.Errorf("empty cause should not set header")
+		t.Errorf("empty cause should not set header, got %q", headers["hangup-cause"])
 	}
 
 	reset()
-	esl.EventLock(true)(headers)
+	esl.EventLock(true)(headers, &body)
 	if headers["event-lock"] != "true" {
 		t.Errorf("expected event-lock=true")
 	}
 
 	reset()
-	esl.EventLock(false)(headers)
+	esl.EventLock(false)(headers, &body)
 	if headers["event-lock"] != "" {
 		t.Errorf("event-lock=false should not set header")
 	}
 
 	reset()
-	esl.OptHeader("custom-key", "custom-val")(headers)
+	esl.OptHeader("custom-key", "custom-val")(headers, &body)
 	if headers["custom-key"] != "custom-val" {
 		t.Errorf("unexpected: %q", headers["custom-key"])
 	}
 
 	// Combined options
 	reset()
-	esl.CallCommand("execute")(headers)
-	esl.ExecuteApp("playback", "/tmp/beep.wav")(headers)
-	esl.EventLock(true)(headers)
+	esl.CallCommand("execute")(headers, &body)
+	esl.ExecuteApp("playback", "/tmp/beep.wav")(headers, &body)
+	esl.EventLock(true)(headers, &body)
 	if headers["call-command"] != "execute" {
 		t.Error("call-command mismatch")
 	}

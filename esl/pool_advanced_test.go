@@ -264,11 +264,12 @@ func TestPool_Stats(t *testing.T) {
 func TestCall_SendMsgWith_AllOptions(t *testing.T) {
 	// Verify all SendMsgWith options compose correctly
 	headers := make(map[string]string)
+	var body string
 
-	esl.CallCommand("execute")(headers)
-	esl.ExecuteApp("bridge", "sofia/gateway/gw/1000")(headers)
-	esl.EventLock(true)(headers)
-	esl.OptHeader("custom-header", "custom-value")(headers)
+	esl.CallCommand("execute")(headers, &body)
+	esl.ExecuteApp("bridge", "sofia/gateway/gw/1000")(headers, &body)
+	esl.EventLock(true)(headers, &body)
+	esl.OptHeader("custom-header", "custom-value")(headers, &body)
 
 	if headers["call-command"] != "execute" {
 		t.Error("call-command mismatch")

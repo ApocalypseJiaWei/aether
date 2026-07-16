@@ -247,56 +247,6 @@ func (call *Call) SendMsg(ctx context.Context, headers map[string]string) error 
 	return call.sendMsg(ctx, headers, "")
 }
 
-// SendMsgOpt is a functional option for Call.SendMsgWith.
-//
-// Example:
-//
-//	call.SendMsgWith(ctx,
-//	    esl.CallCommand("execute"),
-//	    esl.ExecuteApp("bridge", "sofia/gateway/gw/1000"),
-//	)
-type SendMsgOpt func(headers map[string]string)
-
-// CallCommand sets the call-command header (e.g. "execute", "hangup").
-func CallCommand(cmd string) SendMsgOpt {
-	return func(h map[string]string) { h["call-command"] = cmd }
-}
-
-// ExecuteApp sets call-command=execute plus execute-app-name and execute-app-arg.
-func ExecuteApp(name, arg string) SendMsgOpt {
-	return func(h map[string]string) {
-		h["call-command"] = "execute"
-		h["execute-app-name"] = name
-		if arg != "" {
-			h["execute-app-arg"] = arg
-		}
-	}
-}
-
-// HangupCause sets call-command=hangup with an optional hangup cause.
-func HangupCause(cause string) SendMsgOpt {
-	return func(h map[string]string) {
-		h["call-command"] = "hangup"
-		if cause != "" {
-			h["hangup-cause"] = cause
-		}
-	}
-}
-
-// EventLock sets event-lock on a sendmsg.
-func EventLock(lock bool) SendMsgOpt {
-	return func(h map[string]string) {
-		if lock {
-			h["event-lock"] = "true"
-		}
-	}
-}
-
-// OptHeader sets an arbitrary sendmsg header.
-func OptHeader(key, value string) SendMsgOpt {
-	return func(h map[string]string) { h[key] = value }
-}
-
 // SendMsgWith sends a sendmsg command using functional options.
 //
 // This provides type-safe header construction as an alternative to
@@ -309,12 +259,13 @@ func OptHeader(key, value string) SendMsgOpt {
 //	    esl.ExecuteApp("playback", "/tmp/beep.wav"),
 //	    esl.EventLock(true),
 //	)
-func (call *Call) SendMsgWith(ctx context.Context, opts ...SendMsgOpt) error {
+func (call *Call) SendMsgWith(ctx context.Context, opts ...SendMsgType) error {
 	headers := make(map[string]string, len(opts)+1)
+	var body string
 	for _, opt := range opts {
-		opt(headers)
+		opt(headers, &body)
 	}
-	return call.sendMsg(ctx, headers, "")
+	return call.sendMsg(ctx, headers, body)
 }
 
 // sendMsg is the internal implementation with optional body.
