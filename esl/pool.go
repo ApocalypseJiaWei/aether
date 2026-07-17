@@ -147,7 +147,6 @@ func (p *Pool) acquire(ctx context.Context) *Conn {
 }
 
 // release returns a connection slot to the pool. Called by Call.Close().
-// release returns a connection slot to the pool. Called by Call.Close().
 func (p *Pool) release(conn *Conn) {
 	<-p.sem
 	// Signal that a slot is available on this connection
