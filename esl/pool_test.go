@@ -282,6 +282,48 @@ func TestSendMsgWith(t *testing.T) {
 	t.Log("✅ SendMsgWith functional options OK")
 }
 
+// ─── Benchmarks ──────────────────────────────────────────────────────────────
+
+func BenchmarkSendMsgConstruct(b *testing.B) {
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		esl.CmdVar.SendMsg("uuid-1234-5678",
+			esl.CallCommand("execute"),
+			esl.ExecuteApp("bridge", "sofia/gateway/gw/1000"),
+			esl.EventLock(true),
+		)
+	}
+}
+
+func BenchmarkConferenceBuild(b *testing.B) {
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		esl.CmdVar.ConferenceBGdial("3000", "user/1000")
+	}
+}
+
+func BenchmarkHeaderCI(b *testing.B) {
+	r := &transport.RawResponse{
+		Headers: map[string]string{"Job-Uuid": "abc-def-ghi"},
+	}
+	b.ResetTimer()
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		r.HeaderCI("Job-UUID")
+	}
+}
+
+func BenchmarkHeader(b *testing.B) {
+	r := &transport.RawResponse{
+		Headers: map[string]string{"Job-UUID": "abc-def-ghi"},
+	}
+	b.ResetTimer()
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		r.Header("Job-UUID")
+	}
+}
+
 func TestFilter(t *testing.T) {
 	mt := newMockTransport()
 	defer mt.Close()

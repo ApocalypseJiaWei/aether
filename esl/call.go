@@ -408,6 +408,10 @@ func (call *Call) WaitForAny(ctx context.Context, eventNames ...string) (*Event,
 }
 
 // Consume drains and discards events (useful when you're done listening).
+//
+// Deprecated: This method is inherently racy — events can arrive between
+// drain iterations. Prefer consuming events in a select loop with
+// ctx.Done() instead.
 func (call *Call) Consume() {
 	for {
 		select {

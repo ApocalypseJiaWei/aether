@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"fmt"
 	"io"
 	"net"
@@ -80,6 +81,14 @@ type TCPConfig struct {
 	// BufferSize is the socket read buffer in bytes (default 64KB).
 	BufferSize int
 
+	// TLSConfig enables TLS encryption when non-nil.
+	// Use this for secure ESL connections (wss:// or tcps://).
+	//
+	//	cfg := &transport.TCPConfig{
+	//	    TLSConfig: &tls.Config{InsecureSkipVerify: true},
+	//	}
+	TLSConfig *tls.Config
+
 	// Logger for diagnostic output (optional).
 	Logger Logger
 }
@@ -99,7 +108,7 @@ func DialTCP(ctx context.Context, addr, password string, cfg *TCPConfig) (*TCPTr
 		cfg.BufferSize = defaultBufferSize
 	}
 
-	conn, err := dialWithContext(ctx, addr)
+	conn, err := dialWithContext(ctx, addr, cfg.TLSConfig)
 	if err != nil {
 		return nil, &DialError{Addr: addr, Err: err}
 	}
@@ -138,8 +147,8 @@ func DialTCP(ctx context.Context, addr, password string, cfg *TCPConfig) (*TCPTr
 	return t, nil
 }
 
-// dialWithContext dials with context cancellation support.
-func dialWithContext(ctx context.Context, addr string) (net.Conn, error) {
+// dialWithContext dials with context cancellation support, optionally over TLS.
+func dialWithContext(ctx context.Context, addr string, tlsCfg *tls.Config) (net.Conn, error) {
 	var d net.Dialer
 	type result struct {
 		conn net.Conn
@@ -147,7 +156,13 @@ func dialWithContext(ctx context.Context, addr string) (net.Conn, error) {
 	}
 	ch := make(chan result, 1)
 	go func() {
-		conn, err := d.Dial("tcp", addr)
+		var conn net.Conn
+		var err error
+		if tlsCfg != nil {
+			conn, err = tls.DialWithDialer(&d, "tcp", addr, tlsCfg)
+		} else {
+			conn, err = d.Dial("tcp", addr)
+		}
 		ch <- result{conn, err}
 	}()
 	select {
