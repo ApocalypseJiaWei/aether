@@ -292,6 +292,85 @@ func (Cmd) Connect(key, value string) string {
 //	conn.SendCommand(ctx, Cmd.Raw("myevents"))
 func (Cmd) Raw(cmd string) string { return cmd }
 
+// ─── 会议模式 ────────────────────────────────────────────────────────────────
+
+// ConferenceCall builds a `conference` API command targeting a conference room.
+// Sub-commands: list, xml_list, json_list, count, energy, mute, kick,
+// hangup, play, moh, pause, transfer, bg_dial, volume_in, volume_out, etc.
+//
+//	conn.SendCommand(ctx, Cmd.ConferenceCall("3000", "list"))
+//	conn.SendCommand(ctx, Cmd.ConferenceCall("3000", "bg_dial", "loopback/1000"))
+//	conn.SendCommand(ctx, Cmd.ConferenceCall("3000", "kick", "last"))
+func (Cmd) ConferenceCall(name string, subcmd string, args ...string) string {
+	parts := make([]string, 0, 4+len(args))
+	parts = append(parts, "conference", name, subcmd)
+	parts = append(parts, args...)
+	return "api " + strings.Join(parts, " ")
+}
+
+// ConferenceList is shorthand for ConferenceCall(name, "list").
+func (Cmd) ConferenceList(name string) string {
+	return Cmd{}.ConferenceCall(name, "list")
+}
+
+// ConferenceXMLList is shorthand for ConferenceCall(name, "xml_list").
+func (Cmd) ConferenceXMLList(name string) string {
+	return Cmd{}.ConferenceCall(name, "xml_list")
+}
+
+// ConferenceCount is shorthand for ConferenceCall(name, "count").
+func (Cmd) ConferenceCount(name string) string {
+	return Cmd{}.ConferenceCall(name, "count")
+}
+
+// ConferenceBGdial dials out from a conference to join a participant.
+// If the conference doesn't exist, it is created automatically.
+func (Cmd) ConferenceBGdial(name, endpoint string) string {
+	return Cmd{}.ConferenceCall(name, "bg_dial", endpoint)
+}
+
+// ConferenceKick removes a member from the conference.
+func (Cmd) ConferenceKick(name, member string) string {
+	return Cmd{}.ConferenceCall(name, "kick", member)
+}
+
+// ConferenceMute mutes/unmutes a conference member.
+func (Cmd) ConferenceMute(name, member string, mute bool) string {
+	if mute {
+		return Cmd{}.ConferenceCall(name, "mute", member)
+	}
+	return Cmd{}.ConferenceCall(name, "unmute", member)
+}
+
+// ConferencePlay plays a sound file into the conference.
+func (Cmd) ConferencePlay(name, filePath string) string {
+	return Cmd{}.ConferenceCall(name, "play", filePath)
+}
+
+// ConferenceMoh sets music-on-hold for the conference.
+func (Cmd) ConferenceMoh(name string, on bool) string {
+	if on {
+		return Cmd{}.ConferenceCall(name, "moh", "on")
+	}
+	return Cmd{}.ConferenceCall(name, "moh", "off")
+}
+
+// ConferenceHangup hangs up a member of the conference.
+func (Cmd) ConferenceHangup(name, member string) string {
+	return Cmd{}.ConferenceCall(name, "hangup", member)
+}
+
+// ConferenceTransfer transfers a member to another extension.
+func (Cmd) ConferenceTransfer(name, member, extension string) string {
+	return Cmd{}.ConferenceCall(name, "transfer", member, extension)
+}
+
+// ConferenceOriginate originates a call that joins the conference.
+// Shorthand for: bgapi originate <endpoint> &conference(<name>)
+func (Cmd) ConferenceOriginate(name, endpoint string) string {
+	return "bgapi originate " + endpoint + " &conference(" + name + ")"
+}
+
 // ─── 便捷函数 ────────────────────────────────────────────────────────────────
 
 // CmdVar is a convenience instance so callers can write Cmd.API(...)
