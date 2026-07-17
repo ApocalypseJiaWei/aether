@@ -3,6 +3,7 @@ package esl
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -160,7 +161,14 @@ func (call *Call) BindUUID(uuid string) {
 }
 
 // bind subscribes to Conn events for this Call's UUID.
+// Safe to call multiple times: previous subscription is closed first.
 func (call *Call) bind(uuid string) {
+	// Close previous subscription if any
+	if call.unsub != nil {
+		call.unsub()
+	}
+	call.uuid = uuid
+
 	ch, unsub := call.conn.subscribe(uuid)
 	call.unsub = unsub
 
@@ -284,8 +292,9 @@ func (call *Call) sendMsg(ctx context.Context, headers map[string]string, body s
 		sb.WriteString("\r\n")
 	}
 	if body != "" {
-		// Content-Length header must be set by caller if body is non-empty
-		sb.WriteString("\r\n")
+		sb.WriteString("Content-Length: ")
+		sb.WriteString(strconv.Itoa(len(body)))
+		sb.WriteString("\r\n\r\n")
 		sb.WriteString(body)
 	}
 	_, err := call.conn.sendCommand(ctx, sb.String())
