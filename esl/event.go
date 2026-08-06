@@ -18,15 +18,15 @@ type Event struct {
 	*transport.RawResponse
 }
 
-// Name returns the Event-Name header value.
-func (e *Event) Name() string { return e.Header("Event-Name") }
+// Name returns the Event-Name header value (case-insensitive).
+func (e *Event) Name() string { return e.HeaderCI("Event-Name") }
 
 // Get returns a header value by key (case-insensitive matching).
 func (e *Event) Get(key string) string { return e.HeaderCI(key) }
 
 // GetInt returns a header value parsed as int, or an error.
 func (e *Event) GetInt(key string) (int, error) {
-	s := e.Header(key)
+	s := e.HeaderCI(key)
 	if s == "" {
 		return 0, fmt.Errorf("header %q not found", key)
 	}

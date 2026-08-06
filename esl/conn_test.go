@@ -2,18 +2,29 @@ package esl_test
 
 import (
 	"context"
+	"os"
 	"testing"
 	"time"
 
 	"github.com/ApocalypseJiaWei/aether/esl"
 )
 
+// fsAddr returns the FreeSWITCH ESL address.
+// Override with FS_ADDR env var (e.g. for Docker bridge networking:
+// FS_ADDR=192.168.215.2:8021). Defaults to localhost.
+func fsAddr() string {
+	if addr := os.Getenv("FS_ADDR"); addr != "" {
+		return addr
+	}
+	return "127.0.0.1:8021"
+}
+
 func TestDial_NewCall(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
 	conn, err := esl.Dial(ctx, esl.ConnConfig{
-		Addr:     "127.0.0.1:8021",
+		Addr:     fsAddr(),
 		Password: "ClueCon",
 	})
 	if err != nil {
@@ -55,7 +66,7 @@ func TestDial_CallOriginate(t *testing.T) {
 	defer cancel()
 
 	conn, err := esl.Dial(ctx, esl.ConnConfig{
-		Addr:     "127.0.0.1:8021",
+		Addr:     fsAddr(),
 		Password: "ClueCon",
 	})
 	if err != nil {
@@ -84,7 +95,7 @@ func TestDial_CallAPI(t *testing.T) {
 	defer cancel()
 
 	conn, err := esl.Dial(ctx, esl.ConnConfig{
-		Addr:     "127.0.0.1:8021",
+		Addr:     fsAddr(),
 		Password: "ClueCon",
 	})
 	if err != nil {

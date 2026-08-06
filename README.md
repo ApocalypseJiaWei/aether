@@ -165,10 +165,69 @@ pool, _ := esl.NewPool(ctx, esl.PoolConfig{
 - **Race-safe:** `emit_later` cache handles events that arrive before subscription
 - **Auto-reconnect:** Exponential backoff with `OnReconnect` callbacks
 - **Call lifecycle:** Originate, Bridge, Hangup, Answer, Playback, Set, RecordSession
+- **Command builder:** `Cmd` — type-safe ESL commands for every FreeSWITCH API, plus `Raw()` escape hatch
+- **Conference control:** `Cmd.Conference*` — 13 shortcuts for list/bg_dial/kick/mute/play/transfer/originate
+- **Cross-version compatible:** `HeaderCI` case-insensitive lookup handles FS header casing drift
 - **Pluggable transport:** `Transport` interface for TCP, TLS, WebSocket, mocks
 - **Idempotent close:** Safe to call `Close()` multiple times
 - **Context-driven:** All blocking operations respect `context.Context`
 - **Zero dependencies** beyond Go stdlib
+
+## Command Builder
+
+Construct ESL commands without raw protocol strings:
+
+```go
+// Typed API commands
+resp, _ := tr.SendCommand(ctx, Cmd.API("status"))
+resp, _ := tr.SendCommand(ctx, Cmd.BGAPI("originate user/1000 &echo"))
+
+// sendmsg with functional options
+cmd := Cmd.SendMsg("uuid-1234",
+    CallCommand("execute"),
+    ExecuteApp("playback", "/tmp/beep.wav"),
+    SendMsgBody("custom data"),
+)
+resp, _ = tr.SendCommand(ctx, cmd)
+
+// Conference control
+resp, _ = tr.SendCommand(ctx, Cmd.ConferenceList("3000"))
+resp, _ = tr.SendCommand(ctx, Cmd.ConferenceBGdial("3000", "user/1001"))
+resp, _ = tr.SendCommand(ctx, Cmd.ConferenceOriginate("3000", "loopback/1000"))
+
+// Raw escape hatch for custom/undocumented commands
+resp, _ = tr.SendCommand(ctx, Cmd.Raw("api uuid_getvar uuid hold_music"))
+```
+
+## TLS (Secure ESL)
+
+Enable TLS by setting `TCPConfig.TLSConfig`:
+
+```go
+conn, err := esl.Dial(ctx, esl.ConnConfig{
+    Addr:     "freeswitch.example.com:8021",
+    Password: "ClueCon",
+    TCP: &esl.TCPConfig{
+        TLSConfig: &tls.Config{
+            InsecureSkipVerify: false, // verify real certs in production
+            ServerName:         "freeswitch.example.com",
+        },
+    },
+})
+```
+
+## Pool Full Handling
+
+`AcquireTimeout` bounds how long `NewCall` waits for a free slot:
+
+```go
+pool, _ := esl.NewPool(ctx, esl.PoolConfig{
+    Addr:           "127.0.0.1:8021",
+    Password:       "ClueCon",
+    Size:           4,
+    AcquireTimeout: 5 * time.Second, // NewCall returns ErrPoolFull after 5s
+})
+```
 
 ## Design Guarantees
 
@@ -185,8 +244,8 @@ go test ./esl/ -v -count=1 -run 'Test(Call_Close|Hangup|Errors|PoolConfig)'
 # Transport tests (mock TCP server)
 go test ./transport/ -v -count=1
 
-# Integration tests (requires FreeSWITCH on localhost:8021)
-go test ./esl/ -v -count=1 -run 'TestDial_'
+# Integration tests (requires FreeSWITCH; set FS_ADDR for Docker bridge)
+FS_ADDR=192.168.215.2:8021 go test ./esl/ -v -count=1 -run 'TestDial_'
 ```
 
 ## License

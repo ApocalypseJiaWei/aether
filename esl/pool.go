@@ -58,6 +58,11 @@ type PoolConfig struct {
 	// Total pool capacity = Size × MaxCallsPerConn.
 	MaxCallsPerConn int
 
+	// AcquireTimeout bounds how long NewCall waits for a free slot.
+	// 0 (default) blocks until a slot frees or ctx is cancelled.
+	// When exceeded, NewCall returns ErrPoolFull.
+	AcquireTimeout time.Duration
+
 	// Reconnect config (nil uses defaults).
 	Reconnect *ReconnectConfig
 
@@ -114,14 +119,28 @@ func NewPool(ctx context.Context, cfg PoolConfig) (*Pool, error) {
 }
 
 // acquire picks a connection using round-robin.
-// When all connections are at capacity, it blocks until one becomes available
-// or ctx is cancelled.
-func (p *Pool) acquire(ctx context.Context) *Conn {
+// When all connections are at capacity, it blocks until one becomes available,
+// AcquireTimeout elapses, or ctx is cancelled.
+//
+// Returns ErrPoolClosed if the pool is closed, ErrPoolFull if
+// AcquireTimeout elapses while waiting for a slot.
+func (p *Pool) acquire(ctx context.Context) (*Conn, error) {
+	if p.closed.Load() {
+		return nil, ErrPoolClosed
+	}
+
+	var timeoutCh <-chan time.Time
+	if p.config.AcquireTimeout > 0 {
+		timer := time.NewTimer(p.config.AcquireTimeout)
+		defer timer.Stop()
+		timeoutCh = timer.C
+	}
+
 	for {
 		p.mu.Lock()
 		if len(p.conns) == 0 {
 			p.mu.Unlock()
-			return nil
+			return nil, ErrPoolClosed
 		}
 
 		// Try each connection once
@@ -131,7 +150,7 @@ func (p *Pool) acquire(ctx context.Context) *Conn {
 			if conn.callsActive.Load() < int64(p.config.MaxCallsPerConn) {
 				p.idx = (idx + 1) % len(p.conns)
 				p.mu.Unlock()
-				return conn
+				return conn, nil
 			}
 		}
 		p.mu.Unlock()
@@ -140,8 +159,10 @@ func (p *Pool) acquire(ctx context.Context) *Conn {
 		select {
 		case <-p.connAvailable:
 			continue
+		case <-timeoutCh:
+			return nil, ErrPoolFull
 		case <-ctx.Done():
-			return nil
+			return nil, ctx.Err()
 		}
 	}
 }
@@ -158,7 +179,8 @@ func (p *Pool) release(conn *Conn) {
 
 // NewCall creates a new Call from the pool.
 //
-// Returns ErrPoolClosed if the pool has been shut down.
+// Returns ErrPoolClosed if the pool has been shut down, or ErrPoolFull if
+// AcquireTimeout elapses while waiting for a free slot.
 // Blocks until a connection slot is available or ctx is cancelled.
 func (p *Pool) NewCall(ctx context.Context) (*Call, error) {
 	if p.closed.Load() {
@@ -173,10 +195,10 @@ func (p *Pool) NewCall(ctx context.Context) (*Call, error) {
 	}
 
 	// Round-robin pick a connection (waits if all at capacity)
-	conn := p.acquire(ctx)
-	if conn == nil {
+	conn, err := p.acquire(ctx)
+	if err != nil {
 		<-p.sem // release on failure
-		return nil, ErrPoolClosed
+		return nil, err
 	}
 
 	callCtx, callCancel := context.WithCancel(ctx)

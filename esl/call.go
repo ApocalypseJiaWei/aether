@@ -37,26 +37,6 @@ type Call struct {
 
 // ─── Construction ──────────────────────────────────────────────────────────────
 
-// newCallOnPool creates a Call attached to a Pool.
-func newCallOnPool(pool *Pool, ctx context.Context) (*Call, error) {
-	conn := pool.acquire(ctx)
-	if conn == nil {
-		return nil, ErrPoolClosed
-	}
-
-	callCtx, callCancel := context.WithCancel(ctx)
-	call := &Call{
-		conn:   conn,
-		events: make(chan *Event, 64),
-		ctx:    callCtx,
-		cancel: callCancel,
-		pool:   pool,
-	}
-	conn.callsCreated.Add(1)
-	conn.callsActive.Add(1)
-	return call, nil
-}
-
 // ─── Originate ─────────────────────────────────────────────────────────────────
 
 // OriginateRequest holds parameters for Call.Originate.
