@@ -326,7 +326,33 @@ AETHER_FREEZE_TEST=1 ./scripts/live-test.sh TestLive_FreezeDuringLoad
 docker pause freeswitch; sleep 7; docker unpause freeswitch
 ```
 
-Latest results and methodology: [reports/live-esl-softphone-2026-12-01.md](reports/live-esl-softphone-2026-12-01.md).
+Latest results and methodology: [reports/live-esl-softphone-2026-12-01.md](reports/live-esl-softphone-2026-12-01.md),
+[reports/live-esl-baresip-2026-12-01.md](reports/live-esl-baresip-2026-12-01.md).
+
+### Closed loop with a real SIP softphone (baresip)
+
+`scripts/baresip/` builds a softphone image on top of the same FreeSWITCH image.
+`scripts/sip-test.sh` runs the whole loop inside one network namespace:
+
+```
+aether (ESL) → FreeSWITCH → SIP/RTP → baresip  → CHANNEL_* events → aether
+```
+
+Three baresip instances emulate three real softphone behaviours (`auto` answers,
+`manual` ignores, `early` only rings with 183); the `auto` instance registers as
+extension 1000 so `user/1000` dialling works. No sound card is needed — the
+`auloop` module loops audio back, so media is real (PCMU over RTP).
+
+```bash
+docker build -t aether-baresip:1 -f scripts/baresip/Dockerfile .
+./scripts/sip-test.sh                                   # all SIP cases
+./scripts/sip-test.sh TestLive_SIPRegisterAndDialExtension
+```
+
+Covered: REGISTER (digest), INVITE/180/183/200/ACK/BYE, auto-answer, no-answer
+timeout (`NO_ANSWER`), early media (`CHANNEL_PROGRESS_MEDIA`), `user/<ext>`
+dialling, 6 concurrent SIP calls.
+Not covered yet: softphone-initiated hangup/reject (486), DTMF verification.
 
 Notes for writing your own live test:
 - set `AsyncOriginate: true` — the zero value drives a *synchronous* originate
