@@ -163,7 +163,8 @@ pool, _ := esl.NewPool(ctx, esl.PoolConfig{
 - **Connection pool:** N TCP connections, round-robin distribution
 - **Event routing:** UUID → Caller-Unique-ID → Job-UUID three-level dispatch
 - **Race-safe:** `emit_later` cache handles events that arrive before subscription
-- **Auto-reconnect:** Exponential backoff with `OnReconnect` callbacks
+- **Heartbeat / half-open detection:** Application-level liveness probing (`api status`) with failure counting and forced reconnect — catches a FreeSWITCH that is TCP-alive but frozen
+- **Auto-reconnect:** Exponential backoff (2× per failure, jitter-free by design), bounded connect + handshake timeouts, TLS config retained across reconnects, `OnReconnect` callbacks fired off the reconnect path
 - **Call lifecycle:** Originate, Bridge, Hangup, Answer, Playback, Set, RecordSession
 - **Command builder:** `Cmd` — type-safe ESL commands for every FreeSWITCH API, plus `Raw()` escape hatch
 - **Conference control:** `Cmd.Conference*` — 13 shortcuts for list/bg_dial/kick/mute/play/transfer/originate
@@ -199,9 +200,59 @@ resp, _ = tr.SendCommand(ctx, Cmd.ConferenceOriginate("3000", "loopback/1000"))
 resp, _ = tr.SendCommand(ctx, Cmd.Raw("api uuid_getvar uuid hold_music"))
 ```
 
+## Liveness, Reconnect and Timeouts
+
+TCP being open proves nothing about FreeSWITCH being able to serve events. A
+frozen scheduler, a saturated event bus or a NAT half-open socket all leave the
+socket in a state where reads never fail: `readLoop` blocks forever, `IsAlive()`
+keeps returning `true`, and every call silently stops receiving events. OS
+keepalive does not help either, because the peer still ACKs.
+
+Aether probes at the application layer:
+
+```go
+pool, _ := esl.NewPool(ctx, esl.PoolConfig{
+    Addr:     "127.0.0.1:8021",
+    Password: "ClueCon",
+    Size:     4,
+    Reconnect: &esl.ReconnectConfig{
+        InitialDelay: 200 * time.Millisecond,
+        MaxDelay:     5 * time.Second,
+    },
+    TCP: &esl.TCPConfig{
+        DialTimeout: 5 * time.Second, // bounds TCP connect + ESL auth handshake
+        Heartbeat: esl.HeartbeatConfig{
+            Idle:        45 * time.Second, // silence before probing
+            Timeout:     5 * time.Second,  // per-probe deadline
+            MaxFailures: 3,                // consecutive failures → force reconnect
+        },
+    },
+})
+```
+
+How it behaves:
+
+| Event | Reaction |
+|---|---|
+| Any inbound byte (event, reply) | Refreshes the idle clock, clears the failure streak — **no probe traffic while the connection is busy** |
+| `Idle` of silence | One `api status` probe, serialized with user commands so replies cannot be mismatched |
+| `MaxFailures` consecutive failures | Socket is closed, which surfaces as a read error and hands over to the reconnect backoff |
+| Reconnect succeeds | `event plain ALL` is re-sent (event subscriptions are per-connection server state); failure is counted in `Stats().ResubscribeFailures` |
+
+Defaults are on and are deliberately calmer than most articles suggest: FreeSWITCH
+publishes `HEARTBEAT` every 20s, so a 10s idle threshold would generate a probe on
+every single heartbeat. 45s tolerates two missed heartbeats; death is declared
+within ~60s. Set `Heartbeat{Disabled: true}` to rely on TCP errors only.
+
+`ResubscribeFailures > 0` means a connection is up but receiving no events —
+alert on it. The heartbeat will keep forcing reconnects until a subscription
+sticks.
+
 ## TLS (Secure ESL)
 
-Enable TLS by setting `TCPConfig.TLSConfig`:
+Enable TLS by setting `TCPConfig.TLSConfig`. The config is retained and reused on
+every reconnect attempt, so a network blip can never silently downgrade a secure
+connection to plaintext:
 
 ```go
 conn, err := esl.Dial(ctx, esl.ConnConfig{
@@ -241,8 +292,12 @@ pool, _ := esl.NewPool(ctx, esl.PoolConfig{
 # Unit tests (no FreeSWITCH needed — uses mock transport)
 go test ./esl/ -v -count=1 -run 'Test(Call_Close|Hangup|Errors|PoolConfig)'
 
-# Transport tests (mock TCP server)
+# Transport tests (mock TCP server) — includes heartbeat, TLS-reconnect,
+# handshake timeout and reply-channel buffering
 go test ./transport/ -v -count=1
+
+# Liveness end-to-end: frozen FreeSWITCH → heartbeat → reconnect → resubscribe
+go test ./esl/ -v -count=1 -run 'TestConn_Heartbeat' 
 
 # Integration tests (requires FreeSWITCH; set FS_ADDR for Docker bridge)
 FS_ADDR=192.168.215.2:8021 go test ./esl/ -v -count=1 -run 'TestDial_'

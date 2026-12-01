@@ -73,8 +73,8 @@ type ReconnectableTransport interface {
 	// EnableReconnect enables automatic reconnection on disconnect.
 	//
 	// initialDelay is the delay before the first retry.
-	// maxDelay caps the exponential backoff.
-	// After each failed attempt, delay is multiplied by 1.2.
+	// maxDelay caps the exponential backoff (each failed attempt doubles
+	// the delay, starting again from initialDelay after a success).
 	EnableReconnect(initialDelay, maxDelay Duration)
 
 	// OnReconnect registers a callback invoked after each successful reconnection.

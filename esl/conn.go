@@ -13,9 +13,17 @@ import (
 	"context"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/ApocalypseJiaWei/aether/transport"
 )
+
+// resubscribeTimeout bounds the post-reconnect "event plain ALL" attempt.
+//
+// Event subscriptions are per-connection server state: a reconnected connection
+// receives no events until this succeeds. It must therefore be bounded — a peer
+// that is still unresponsive would otherwise block the reconnect pipeline.
+const resubscribeTimeout = 5 * time.Second
 
 // Conn is an ESL connection to FreeSWITCH that can host multiple Calls.
 //
@@ -39,10 +47,11 @@ type Conn struct {
 	wg     sync.WaitGroup
 
 	// Stats
-	callsCreated atomic.Int64
-	callsActive  atomic.Int64
-	cmdsSent     atomic.Int64
-	reconnects   atomic.Int64
+	callsCreated        atomic.Int64
+	callsActive         atomic.Int64
+	cmdsSent            atomic.Int64
+	reconnects          atomic.Int64
+	resubscribeFailures atomic.Int64
 }
 
 // ConnConfig configures a connection.
@@ -120,7 +129,15 @@ func Dial(ctx context.Context, cfg ConnConfig) (*Conn, error) {
 		rt.EnableReconnect(cfg.Reconnect.InitialDelay, cfg.Reconnect.MaxDelay)
 		rt.OnReconnect(func(tr transport.Transport) error {
 			c.reconnects.Add(1)
-			tr.SendCommand(tctx, "event plain ALL")
+			// Re-subscribe with its own deadline. Event subscriptions are
+			// per-connection server state, so a reconnected connection receives
+			// nothing until this succeeds. If the peer is still unresponsive the
+			// attempt must fail fast: the heartbeat will force another reconnect.
+			ctx, cancel := context.WithTimeout(tctx, resubscribeTimeout)
+			defer cancel()
+			if _, err := tr.SendCommand(ctx, "event plain ALL"); err != nil {
+				c.resubscribeFailures.Add(1)
+			}
 			return nil
 		})
 	}
@@ -201,10 +218,11 @@ func (c *Conn) Close() error {
 // Stats returns connection statistics.
 func (c *Conn) Stats() ConnStats {
 	return ConnStats{
-		CallsCreated: c.callsCreated.Load(),
-		CallsActive:  c.callsActive.Load(),
-		CmdsSent:     c.cmdsSent.Load(),
-		Reconnects:   c.reconnects.Load(),
+		CallsCreated:        c.callsCreated.Load(),
+		CallsActive:         c.callsActive.Load(),
+		CmdsSent:            c.cmdsSent.Load(),
+		Reconnects:          c.reconnects.Load(),
+		ResubscribeFailures: c.resubscribeFailures.Load(),
 	}
 }
 
@@ -217,6 +235,10 @@ type ConnStats struct {
 	CallsActive  int64
 	CmdsSent     int64
 	Reconnects   int64
+	// ResubscribeFailures counts reconnects where "event plain ALL" could not be
+	// restored — while non-zero, this connection is connected but receives no
+	// events, and the heartbeat will force another reconnect.
+	ResubscribeFailures int64
 }
 
 // ─── subscription ─────────────────────────────────────────────────────────────

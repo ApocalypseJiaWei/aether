@@ -78,6 +78,18 @@ type PoolConfig struct {
 // Use it as: PoolConfig{TCP: &esl.TCPConfig{EventBufSize: 512}}
 type TCPConfig = transport.TCPConfig
 
+// HeartbeatConfig is an alias for transport.HeartbeatConfig.
+//
+// Liveness probing is on by default (zero value). To tune it:
+//
+//	pool, _ := esl.NewPool(ctx, esl.PoolConfig{
+//	    Addr: "127.0.0.1:8021", Password: "ClueCon", Size: 4,
+//	    TCP: &esl.TCPConfig{
+//	        Heartbeat: esl.HeartbeatConfig{Idle: 30 * time.Second},
+//	    },
+//	})
+type HeartbeatConfig = transport.HeartbeatConfig
+
 // Logger is the logging interface. Compatible with log.Logger, zap, zerolog, etc.
 type Logger interface {
 	Printf(format string, args ...any)
@@ -286,22 +298,24 @@ func (p *Pool) Stats() PoolStats {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	var totalCreated, totalActive, totalCmds, totalReconn int64
+	var totalCreated, totalActive, totalCmds, totalReconn, totalResubFail int64
 	for _, conn := range p.conns {
 		s := conn.Stats()
 		totalCreated += s.CallsCreated
 		totalActive += s.CallsActive
 		totalCmds += s.CmdsSent
 		totalReconn += s.Reconnects
+		totalResubFail += s.ResubscribeFailures
 	}
 
 	return PoolStats{
-		ConnCount:    len(p.conns),
-		CallsCreated: totalCreated,
-		CallsActive:  totalActive,
-		CmdsSent:     totalCmds,
-		Reconnects:   totalReconn,
-		MaxCalls:     p.config.Size * p.config.MaxCallsPerConn,
+		ConnCount:           len(p.conns),
+		CallsCreated:        totalCreated,
+		CallsActive:         totalActive,
+		CmdsSent:            totalCmds,
+		Reconnects:          totalReconn,
+		ResubscribeFailures: totalResubFail,
+		MaxCalls:            p.config.Size * p.config.MaxCallsPerConn,
 	}
 }
 
@@ -312,5 +326,9 @@ type PoolStats struct {
 	CallsActive  int64 // currently active calls
 	CmdsSent     int64 // total commands sent
 	Reconnects   int64 // total reconnections
-	MaxCalls     int   // maximum concurrent calls
+	// ResubscribeFailures counts reconnects where event subscription could not
+	// be restored: the connection is up but receiving no events until the next
+	// successful reconnect. Alert on any increase.
+	ResubscribeFailures int64
+	MaxCalls            int // maximum concurrent calls
 }
