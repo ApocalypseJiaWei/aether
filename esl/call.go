@@ -30,7 +30,7 @@ type Call struct {
 	unsub  func() // unsubscribe from Conn event routing
 	wg     sync.WaitGroup
 
-	pool   *Pool    // nil if created directly via Conn
+	pool   *Pool // nil if created directly via Conn
 	closed atomic.Bool
 	mu     sync.Mutex
 }
@@ -59,7 +59,15 @@ type OriginateRequest struct {
 	// Variables are channel variables set before the call.
 	Variables map[string]string
 
-	// AsyncOriginate, if true, uses bgapi (non-blocking). Default is true.
+	// AsyncOriginate selects bgapi (true) or api (false) for the originate.
+	//
+	// The zero value is false, which means a SYNCHRONOUS originate: the call
+	// blocks until FreeSWITCH finishes originating (for loopback/echo dial
+	// strings that is seconds), and because commands are serialized per
+	// connection, every other Call on the same connection waits too.
+	//
+	// Set it to true for softphone-style behaviour: originate returns as soon
+	// as the job is queued and the outcome arrives as channel events.
 	AsyncOriginate bool
 }
 
@@ -78,7 +86,7 @@ func (call *Call) Originate(ctx context.Context, req OriginateRequest) error {
 		return err
 	}
 	uuid := strings.TrimSpace(resp.Body)
-	if strings.HasPrefix(uuid, "-ERR") {
+	if strings.HasPrefix(uuid, "-") {
 		return &OriginateError{Reason: uuid}
 	}
 	call.uuid = uuid
@@ -88,6 +96,11 @@ func (call *Call) Originate(ctx context.Context, req OriginateRequest) error {
 	sb.WriteString("{")
 	sb.WriteString("origination_uuid=")
 	sb.WriteString(uuid)
+	if req.Timeout > 0 {
+		// 实际生效的无应答超时；原先只赋默认值却没写进命令，等于被忽略
+		sb.WriteString(",originate_timeout=")
+		sb.WriteString(strconv.Itoa(req.Timeout))
+	}
 	if req.CallerID != "" {
 		sb.WriteString(",origination_caller_id_number=")
 		sb.WriteString(req.CallerID)
@@ -125,8 +138,15 @@ func (call *Call) Originate(ctx context.Context, req OriginateRequest) error {
 		return err
 	}
 	body := strings.TrimSpace(resp.Body)
-	if strings.HasPrefix(body, "-ERR") {
+	// FreeSWITCH 用 "-ERR ..." 表示拒绝、"-USAGE ..." 表示参数不合法，
+	// 二者都是失败，统一按前缀 "-" 判定。
+	if strings.HasPrefix(body, "-") {
 		return &OriginateError{UUID: uuid, Reason: body}
+	}
+	// bgapi 的错误落在 Reply-Text 上（api 才在 body 里）：不同步检查会
+	// 把「号码不存在/拨号串非法」这类立即失败当成成功返回。
+	if reply := strings.TrimSpace(resp.HeaderCI("Reply-Text")); strings.HasPrefix(reply, "-ERR") {
+		return &OriginateError{UUID: uuid, Reason: reply}
 	}
 
 	return nil
