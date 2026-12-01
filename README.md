@@ -303,6 +303,37 @@ go test ./esl/ -v -count=1 -run 'TestConn_Heartbeat'
 FS_ADDR=192.168.215.2:8021 go test ./esl/ -v -count=1 -run 'TestDial_'
 ```
 
+### Live softphone-style suite
+
+`esl/live_softphone_test.go` drives real calls through a real switch: originate →
+answer → set variable → playback → hangup, plus concurrency, event isolation,
+server-side disconnect, remote hangup, invalid destinations, and a
+freeze-while-under-load scenario. Each call uses the `null/` endpoint with
+`&park`, which answers in milliseconds and is then fully controlled over ESL —
+from the switch's point of view this is an established call.
+
+```bash
+# Cross-compiles, then runs the test binary inside a sidecar container that
+# shares FreeSWITCH's network namespace (127.0.0.1:8021 reaches the switch,
+# and `docker pause freeswitch` does not freeze the test process).
+./scripts/live-test.sh
+
+# Scale up
+AETHER_LIVE_CALLS=100 AETHER_LIVE_CONNS=4 ./scripts/live-test.sh TestLive_Concurrent
+
+# Freeze/recover under load (run the pause from another terminal)
+AETHER_FREEZE_TEST=1 ./scripts/live-test.sh TestLive_FreezeDuringLoad
+docker pause freeswitch; sleep 7; docker unpause freeswitch
+```
+
+Latest results and methodology: [reports/live-esl-softphone-2026-12-01.md](reports/live-esl-softphone-2026-12-01.md).
+
+Notes for writing your own live test:
+- set `AsyncOriginate: true` — the zero value drives a *synchronous* originate
+  that holds the connection's write lock for the whole call.
+- `loopback/9196` (echo) does not `answer`, so `CHANNEL_ANSWER` arrives only
+  after ~10s; prefer `null/` or a dialplan extension that answers explicitly.
+
 ## License
 
 MIT
