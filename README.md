@@ -245,9 +245,11 @@ pool, _ := esl.NewPool(ctx, esl.PoolConfig{
     Size:            30,   // capacity = Size × MaxCallsPerConn
     MaxCallsPerConn: 100,
     WatchdogUnhealthy: 2 * time.Minute, // replace a slot wedged longer than this
-    // Narrow the event subscription: every connection receives every event
-    // of the whole switch, so "event plain ALL" multiplies event traffic by
-    // the number of connections.
+    // Optional: split the event plane out. With N subscribed connections every
+    // switch event is delivered N times; one dedicated event connection plus
+    // unsubscribed command connections delivers it once.
+    EventSize: 1,
+    // Narrow the event subscription as well — both effects multiply.
     Events: []string{"CHANNEL_ANSWER", "CHANNEL_HANGUP_COMPLETE", "CHANNEL_BRIDGE"},
 })
 ```
@@ -259,6 +261,9 @@ Measured on a real switch + real SIP softphone (10s per step, 4 connections):
 | 50 | 500 | 0 | 49.9/s | 28ms | 16.4 |
 | 100 | 1000 | 0 | 99.9/s | 28ms | 14.0 |
 | 200 | 2000 | 0 | 199.5/s | 25ms | 11.4 |
+
+With `EventSize: 1` the same 50 CPS run received **4.1 events/call** instead of
+113.9 (28× less), at identical throughput and latency.
 
 Sizing rule: `peak concurrency = call rate × call duration`, so 50 CPS with
 60-second calls needs `Size × MaxCallsPerConn ≥ 3000`. Watch

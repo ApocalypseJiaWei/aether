@@ -103,6 +103,13 @@ type ConnConfig struct {
 	// EventCacheSize caps the number of cached events (default 1024).
 	EventCacheSize int
 
+	// NoEventSubscription disables the server-side event subscription
+	// entirely. Used for control-plane-only connections when the pool splits
+	// the event plane out (PoolConfig.EventSize > 0): only the dedicated event
+	// connections subscribe, so each event is delivered once instead of once
+	// per connection.
+	NoEventSubscription bool
+
 	// Events limits the server-side subscription. Empty = "event plain ALL".
 	//
 	// 重要：连接订阅的事件是「整台交换机」的，而且每条连接都会各收一份。
@@ -198,6 +205,9 @@ func Dial(ctx context.Context, cfg ConnConfig) (*Conn, error) {
 			// per-connection server state, so a reconnected connection receives
 			// nothing until this succeeds. If the peer is still unresponsive the
 			// attempt must fail fast: the heartbeat will force another reconnect.
+			if cfg.NoEventSubscription {
+				return nil // 控制面连接：无需恢复订阅
+			}
 			ctx, cancel := context.WithTimeout(tctx, resubscribeTimeout)
 			defer cancel()
 			if _, err := tr.SendCommand(ctx, eventSubscription(cfg.Events)); err != nil {
@@ -216,9 +226,11 @@ func Dial(ctx context.Context, cfg ConnConfig) (*Conn, error) {
 		})
 	}
 
-	// Subscribe to events (ALL by default; a list is strongly recommended at scale)
-	subscribeCmd := eventSubscription(cfg.Events)
-	t.SendCommand(tctx, subscribeCmd)
+	// Subscribe to events (ALL by default; a list is strongly recommended at scale).
+	// Control-plane-only connections skip this entirely.
+	if !cfg.NoEventSubscription {
+		t.SendCommand(tctx, eventSubscription(cfg.Events))
+	}
 
 	// Start event router
 	c.wg.Add(1)
@@ -294,6 +306,7 @@ func (c *Conn) newCall(ctx context.Context) *Call {
 
 	call := &Call{
 		conn:   c,
+		evsrc:  c, // 直连模式：命令与事件同一条连接
 		events: make(chan *Event, 64),
 		ctx:    callCtx,
 		cancel: callCancel,

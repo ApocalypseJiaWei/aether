@@ -71,6 +71,7 @@ type Pool struct {
 // poolSlot owns one connection slot of the pool.
 type poolSlot struct {
 	conn       *Conn     // nil until a connection has been established
+	eventPlane bool      // dedicated event connection (never hosts calls)
 	connecting bool      // a dial is in flight
 	lastErr    error     // last dial error (diagnostics)
 	since      time.Time // when the current connection was established
@@ -129,6 +130,21 @@ type PoolConfig struct {
 	// (events are delivered once per connection). At scale set the exact list
 	// you need, e.g. []string{"CHANNEL_ANSWER", "CHANNEL_HANGUP_COMPLETE"}.
 	Events []string
+
+	// EventSize splits the event plane out of the command plane.
+	//
+	// FreeSWITCH delivers events per connection: with N command connections
+	// subscribed, every event is sent N times. Setting EventSize > 0 creates
+	// that many dedicated event connections (subscribed, no calls) and leaves
+	// the Size command connections unsubscribed, so each event is delivered
+	// EventSize times instead of Size+EventSize times.
+	//
+	//	 0 (default) → 保持原行为：每条连接既发命令又收事件
+	//	 N > 0       → 拆分为 Size 条命令连接 + N 条事件连接
+	//
+	// EventSize 1 is the recommended setting for high CPS; use more only if a
+	// single event connection becomes the bottleneck.
+	EventSize int
 
 	// Reconnect config (nil uses defaults).
 	Reconnect *ReconnectConfig
@@ -210,15 +226,18 @@ func NewPool(ctx context.Context, cfg PoolConfig) (*Pool, error) {
 	pctx, cancel := context.WithCancel(context.Background())
 	pool := &Pool{
 		config:        cfg,
-		slots:         make([]*poolSlot, cfg.Size),
+		slots:         make([]*poolSlot, 0, cfg.Size+cfg.EventSize),
 		sem:           make(chan struct{}, cfg.Size*cfg.MaxCallsPerConn),
 		connAvailable: make(chan struct{}, 1),
 		stateCh:       make(chan struct{}, 1),
 		ctx:           pctx,
 		cancel:        cancel,
 	}
-	for i := range pool.slots {
-		pool.slots[i] = &poolSlot{}
+	for i := 0; i < cfg.Size; i++ {
+		pool.slots = append(pool.slots, &poolSlot{})
+	}
+	for i := 0; i < cfg.EventSize; i++ {
+		pool.slots = append(pool.slots, &poolSlot{eventPlane: true})
 	}
 
 	// Supervisor keeps every slot connected for the lifetime of the pool.
@@ -313,13 +332,16 @@ func (p *Pool) dialSlot(slot *poolSlot) {
 	ctx, cancel := context.WithTimeout(p.ctx, p.config.ConnectTimeout)
 	defer cancel()
 
+	// 拆分模式下：命令面连接不订阅事件（事件只由事件面连接收一份）
+	noEvents := !slot.eventPlane && p.config.EventSize > 0
 	conn, err := Dial(ctx, ConnConfig{
-		Addr:           p.config.Addr,
-		Password:       p.config.Password,
-		Reconnect:      p.config.Reconnect,
-		TCP:            p.config.TCP,
-		CommandTimeout: p.config.CommandTimeout,
-		Events:         p.config.Events,
+		Addr:                p.config.Addr,
+		Password:            p.config.Password,
+		Reconnect:           p.config.Reconnect,
+		TCP:                 p.config.TCP,
+		CommandTimeout:      p.config.CommandTimeout,
+		Events:              p.config.Events,
+		NoEventSubscription: noEvents,
 	})
 
 	p.mu.Lock()
@@ -438,19 +460,39 @@ func (p *Pool) WaitReady(ctx context.Context) error {
 	}
 }
 
-// Ready reports whether at least one connection is usable.
-func (p *Pool) Ready() bool { return p.readyCount() > 0 }
+// Ready reports whether the pool can carry calls: at least one healthy command
+// connection, and — when the event plane is split — at least one healthy event
+// connection (otherwise calls would never receive events).
+func (p *Pool) Ready() bool {
+	return p.readyCount() > 0 && p.eventReady()
+}
 
-func (p *Pool) readyCount() int {
+// readyCount returns the number of healthy command-plane connections.
+func (p *Pool) readyCount() int { return p.readyPlaneCount(false) }
+
+// readyPlaneCount counts healthy slots of one plane.
+func (p *Pool) readyPlaneCount(eventPlane bool) int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	n := 0
 	for _, s := range p.slots {
+		if s.eventPlane != eventPlane {
+			continue
+		}
 		if s.conn != nil && s.conn.Alive() {
 			n++
 		}
 	}
 	return n
+}
+
+// eventReady reports whether the event plane can deliver events.
+// When the pool is not split, the command connections carry the events.
+func (p *Pool) eventReady() bool {
+	if p.config.EventSize == 0 {
+		return p.readyCount() > 0
+	}
+	return p.readyPlaneCount(true) > 0
 }
 
 // acquire picks a healthy connection using round-robin.
@@ -484,7 +526,7 @@ func (p *Pool) acquire(ctx context.Context) (*Conn, error) {
 		for i := 0; i < len(p.slots); i++ {
 			idx := (p.idx + i) % len(p.slots)
 			slot := p.slots[idx]
-			if slot.conn == nil || !slot.conn.Alive() {
+			if slot.eventPlane || slot.conn == nil || !slot.conn.Alive() {
 				continue
 			}
 			healthy++
@@ -508,6 +550,35 @@ func (p *Pool) acquire(ctx context.Context) (*Conn, error) {
 			return nil, ErrPoolFull
 		case <-ctx.Done():
 			return nil, ctx.Err()
+		}
+	}
+}
+
+// eventConn returns a healthy event-plane connection, or nil when the pool is
+// not split (events then travel on the command connection itself).
+func (p *Pool) eventConn(ctx context.Context) (*Conn, error) {
+	if p.config.EventSize == 0 {
+		return nil, nil
+	}
+	for {
+		p.mu.Lock()
+		for _, s := range p.slots {
+			if s.eventPlane && s.conn != nil && s.conn.Alive() {
+				c := s.conn
+				p.mu.Unlock()
+				return c, nil
+			}
+		}
+		p.mu.Unlock()
+
+		if p.closed.Load() {
+			return nil, ErrPoolClosed
+		}
+		select {
+		case <-p.stateCh:
+		case <-time.After(20 * time.Millisecond):
+		case <-ctx.Done():
+			return nil, ErrUnavailable
 		}
 	}
 }
@@ -556,9 +627,18 @@ func (p *Pool) NewCall(ctx context.Context) (*Call, error) {
 		return nil, err
 	}
 
+	// 拆分模式下先拿到一条可用的事件连接；拿不到就不能交付 Call
+	// （否则业务会收到一个永远没有事件的 Call）。
+	evsrc, err := p.eventConn(ctx)
+	if err != nil {
+		<-p.sem
+		return nil, err
+	}
+
 	callCtx, callCancel := context.WithCancel(ctx)
 	call := &Call{
 		conn:   conn,
+		evsrc:  evsrc,
 		events: make(chan *Event, 64),
 		ctx:    callCtx,
 		cancel: callCancel,
@@ -706,9 +786,13 @@ func (p *Pool) Stats() PoolStats {
 
 // PoolStats holds pool-level statistics.
 type PoolStats struct {
-	ConnCount  int  // configured connection slots
-	ReadyConns int  // connections currently usable
-	Ready      bool // ReadyConns > 0
+	ConnCount  int // command-plane connection slots
+	ReadyConns int // command-plane connections currently usable
+	// EventConns / ReadyEventConns describe the dedicated event plane
+	// (both 0 when the pool is not split).
+	EventConns      int
+	ReadyEventConns int
+	Ready           bool // command plane (and event plane when split) usable
 	// LastError is the most recent dial error, for diagnostics when no
 	// connection is ready.
 	LastError string

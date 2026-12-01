@@ -24,7 +24,10 @@ import (
 //	defer call.Close()
 //	for ev := range call.Events() { ... }
 type Call struct {
-	conn   *Conn
+	conn *Conn
+	// evsrc 是事件的来源连接。默认与 conn 相同；当连接池把事件面拆出去时，
+	// 它指向专用的事件连接——命令走 conn，事件只从一条连接收一份。
+	evsrc  *Conn
 	events chan *Event // isolated event channel
 	uuid   string      // bound UUID
 
@@ -168,6 +171,14 @@ func (call *Call) BindUUID(uuid string) {
 
 // bind subscribes to Conn events for this Call's UUID.
 // Safe to call multiple times: previous subscription is closed first.
+// eventSource 返回接收事件的连接（默认就是命令连接）。
+func (call *Call) eventSource() *Conn {
+	if call.evsrc != nil {
+		return call.evsrc
+	}
+	return call.conn
+}
+
 func (call *Call) bind(uuid string) {
 	// Close previous subscription if any
 	if call.unsub != nil {
@@ -175,7 +186,7 @@ func (call *Call) bind(uuid string) {
 	}
 	call.uuid = uuid
 
-	ch, unsub := call.conn.subscribe(uuid)
+	ch, unsub := call.eventSource().subscribe(uuid)
 	call.unsub = unsub
 
 	call.wg.Add(1)
@@ -487,12 +498,14 @@ func (call *Call) Context() context.Context { return call.ctx }
 // Convenience wrapper around Conn.Filter. Note: the filter applies
 // to the entire Conn, affecting all Calls on it.
 func (call *Call) Filter(ctx context.Context, header, value string) error {
-	return call.conn.Filter(ctx, header, value)
+	// 事件从事件来源连接到达，因此过滤必须下到那条连接上；
+	// 在拆分模式下命令连接根本没有订阅，过滤它没有意义。
+	return call.eventSource().Filter(ctx, header, value)
 }
 
 // FilterDelete removes a server-side event filter on this Call's connection.
 func (call *Call) FilterDelete(ctx context.Context, header, value string) error {
-	return call.conn.FilterDelete(ctx, header, value)
+	return call.eventSource().FilterDelete(ctx, header, value)
 }
 
 // ─── Lifecycle ─────────────────────────────────────────────────────────────────

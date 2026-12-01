@@ -95,6 +95,7 @@ docker run --rm --name aether-softphone-lab --network "container:$FS_CONTAINER" 
   -e AETHER_CPS_DURATION="${AETHER_CPS_DURATION:-}" \
   -e AETHER_POOL_CONNS="${AETHER_POOL_CONNS:-}" \
   -e AETHER_POOL_MAXCALLS="${AETHER_POOL_MAXCALLS:-}" \
+  -e AETHER_EVENT_CONNS="${AETHER_EVENT_CONNS:-}" \
   -e FS_ADDR=127.0.0.1:8021 \
   -v "$WORK":/work \
   --entrypoint /opt/aether/lab.sh \

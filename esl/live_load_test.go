@@ -54,12 +54,14 @@ func TestLive_SustainedCPS(t *testing.T) {
 	seconds := envInt("AETHER_CPS_DURATION", 10)
 	conns := envInt("AETHER_POOL_CONNS", 4)
 	maxCalls := envInt("AETHER_POOL_MAXCALLS", 100)
+	eventConns := envInt("AETHER_EVENT_CONNS", 0) // >0：把事件面拆出去
 	total := cps * seconds
 
 	cfg := esl.PoolConfig{
 		Addr:            liveAddr(t),
 		Password:        livePassword,
 		Size:            conns,
+		EventSize:       eventConns,
 		MaxCallsPerConn: maxCalls,
 		AcquireTimeout:  10 * time.Second,
 		ConnectTimeout:  5 * time.Second,
@@ -204,7 +206,11 @@ func TestLive_SustainedCPS(t *testing.T) {
 	st := pool.Stats()
 
 	achieved := float64(oks) / elapsed.Seconds()
-	t.Logf("目标 %d CPS × %ds = %d 通；连接数 %d × 每连接 %d；%s", cps, seconds, total, conns, maxCalls, eventMode)
+	plane := "单平面（每条连接都收事件）"
+	if eventConns > 0 {
+		plane = fmt.Sprintf("拆分平面（%d 条命令连接 + %d 条事件连接）", conns, eventConns)
+	}
+	t.Logf("目标 %d CPS × %ds = %d 通；%s；每连接 %d；%s", cps, seconds, total, plane, maxCalls, eventMode)
 	t.Logf("结果: 成功 %d / 失败 %d（%.2f%%），实际吞吐 %.1f 通/秒，总耗时 %v",
 		oks, fails, float64(fails)*100/float64(oks+fails), achieved, elapsed.Round(time.Millisecond))
 	t.Logf("应答延迟: p50=%v p95=%v p99=%v max=%v",

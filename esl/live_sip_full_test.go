@@ -15,6 +15,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -100,10 +101,17 @@ func sipPoolFull(t *testing.T) *esl.Pool {
 	if os.Getenv("AETHER_SIP") == "" {
 		t.Skip("未启用 SIP 软电话测试（scripts/sip-test.sh 会设置 AETHER_SIP=1）")
 	}
+	eventConns := 0
+	if v := os.Getenv("AETHER_EVENT_CONNS"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			eventConns = n
+		}
+	}
 	pool, err := esl.NewPool(context.Background(), esl.PoolConfig{
 		Addr:            liveAddr(t),
 		Password:        livePassword,
 		Size:            2,
+		EventSize:       eventConns,
 		MaxCallsPerConn: 16,
 		AcquireTimeout:  20 * time.Second,
 		ConnectTimeout:  5 * time.Second,
