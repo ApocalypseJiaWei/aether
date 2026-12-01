@@ -271,6 +271,8 @@ Sizing rule: `peak concurrency = call rate × call duration`, so 50 CPS with
 `Stats().WatchdogReplacements` (should stay at 0).
 
 Design notes and the capacity model: [reports/watchdog-and-capacity-2026-12-01.md](reports/watchdog-and-capacity-2026-12-01.md).
+Going live? Work through [reports/pre-launch-capacity-checklist.md](reports/pre-launch-capacity-checklist.md)
+(sizing formulas, config baseline, load/failure drills, alert thresholds, Go/No-Go gates).
 
 ## Liveness, Reconnect and Timeouts
 
