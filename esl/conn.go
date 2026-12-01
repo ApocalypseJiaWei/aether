@@ -11,7 +11,7 @@ package esl
 
 import (
 	"context"
-	"sort"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -46,6 +46,7 @@ type Conn struct {
 	// 制，每个历史 UUID 都会永久驻留一份完整事件（长期运行 = 内存持续增长）。
 	// 因此这里同时限制容量与存活时间。
 	later    map[string]*cachedEvent
+	laterSeq []string // 插入顺序，用于 O(1) 淘汰
 	laterTTL time.Duration
 	laterCap int
 
@@ -70,6 +71,7 @@ type Conn struct {
 	cmdsSent            atomic.Int64
 	reconnects          atomic.Int64
 	resubscribeFailures atomic.Int64
+	eventsRecv          atomic.Int64
 }
 
 // cachedEvent 是竞态缓存里的一条事件：带上写入时间以便按 TTL 淘汰。
@@ -100,6 +102,13 @@ type ConnConfig struct {
 
 	// EventCacheSize caps the number of cached events (default 1024).
 	EventCacheSize int
+
+	// Events limits the server-side subscription. Empty = "event plain ALL".
+	//
+	// 重要：连接订阅的事件是「整台交换机」的，而且每条连接都会各收一份。
+	// 高并发场景下 ALL 会让同一条事件被复制 N 份（N = 连接数），这是吞吐
+	// 与 CPU 的主要放大器。按需指定事件名可把事件量降到 1/N。
+	Events []string
 }
 
 // ReconnectConfig holds reconnection parameters.
@@ -191,7 +200,7 @@ func Dial(ctx context.Context, cfg ConnConfig) (*Conn, error) {
 			// attempt must fail fast: the heartbeat will force another reconnect.
 			ctx, cancel := context.WithTimeout(tctx, resubscribeTimeout)
 			defer cancel()
-			if _, err := tr.SendCommand(ctx, "event plain ALL"); err != nil {
+			if _, err := tr.SendCommand(ctx, eventSubscription(cfg.Events)); err != nil {
 				c.resubscribeFailures.Add(1)
 				return nil
 			}
@@ -207,8 +216,9 @@ func Dial(ctx context.Context, cfg ConnConfig) (*Conn, error) {
 		})
 	}
 
-	// Subscribe to all events
-	t.SendCommand(tctx, "event plain ALL")
+	// Subscribe to events (ALL by default; a list is strongly recommended at scale)
+	subscribeCmd := eventSubscription(cfg.Events)
+	t.SendCommand(tctx, subscribeCmd)
 
 	// Start event router
 	c.wg.Add(1)
@@ -329,6 +339,7 @@ func (c *Conn) Stats() ConnStats {
 		Reconnects:          c.reconnects.Load(),
 		ResubscribeFailures: c.resubscribeFailures.Load(),
 		CachedEvents:        int64(c.CachedEvents()),
+		EventsReceived:      c.eventsRecv.Load(),
 	}
 }
 
@@ -340,6 +351,15 @@ func (c *Conn) Transport() transport.Transport { return c.tr }
 // While the transport is reconnecting this returns false; calls waiting on the
 // pool are held until it recovers, so application code rarely needs this.
 func (c *Conn) Alive() bool { return c.tr.IsAlive() }
+
+// eventSubscription builds the "event" command for the requested event list.
+// Empty list means subscribe to everything (FreeSWITCH's "event plain ALL").
+func eventSubscription(events []string) string {
+	if len(events) == 0 {
+		return "event plain ALL"
+	}
+	return "event plain " + strings.Join(events, " ")
+}
 
 // ConnStats holds connection-level counters.
 type ConnStats struct {
@@ -354,6 +374,10 @@ type ConnStats struct {
 	// CachedEvents is the current size of the race cache (bounded, see
 	// EventCacheSize/EventCacheTTL).
 	CachedEvents int64
+	// EventsReceived counts every event this connection read from the wire.
+	// It scales with (connections × switch event rate), which is why high-CPS
+	// deployments should narrow PoolConfig.Events instead of using ALL.
+	EventsReceived int64
 }
 
 // ─── subscription ─────────────────────────────────────────────────────────────
@@ -369,6 +393,7 @@ func (c *Conn) eventLoop() {
 	defer c.wg.Done()
 
 	for raw := range c.tr.Events() {
+		c.eventsRecv.Add(1)
 		ev := &Event{RawResponse: raw}
 
 		// Dispatch keys: Unique-ID → Caller-Unique-ID → Job-UUID
@@ -380,22 +405,27 @@ func (c *Conn) eventLoop() {
 			raw.HeaderCI("Job-UUID"),
 		}
 
-		dispatched := false
+		// 一次读锁内完成三级查找：高并发下每个事件都要走这里，减少锁往返
+		var sub *subscription
+		c.mu.RLock()
 		for _, key := range keys {
 			if key == "" {
 				continue
 			}
-			c.mu.RLock()
-			sub, ok := c.subscribers[key]
-			c.mu.RUnlock()
-			if ok {
-				select {
-				case sub.ch <- ev:
-				default: // Call too slow, drop event
-				}
-				dispatched = true
+			if s, ok := c.subscribers[key]; ok {
+				sub = s
 				break
 			}
+		}
+		c.mu.RUnlock()
+
+		dispatched := false
+		if sub != nil {
+			select {
+			case sub.ch <- ev:
+			default: // Call too slow, drop event
+			}
+			dispatched = true
 		}
 
 		// Race handling (emit_later): cache events that arrived before subscription.
@@ -422,25 +452,18 @@ func (c *Conn) eventLoop() {
 func (c *Conn) putLaterLocked(key string, ev *Event) {
 	now := time.Now()
 
-	// 尺寸到顶：先清过期，仍然满就丢弃最旧的一半（近似 LRU，避免每次插入
-	// 都做全量排序）。
+	// 尺寸到顶：先按 TTL 清理，再按插入顺序淘汰最旧的（O(1)，不做排序）。
+	// 高并发下这里每秒会被调用上千次，不能有 O(n log n)。
 	if c.laterCap > 0 && len(c.later) >= c.laterCap {
 		c.evictExpiredLocked(now)
-		if len(c.later) >= c.laterCap {
-			cutoff := now
-			// 找出大致的中位时间作为批量淘汰线
-			times := make([]time.Time, 0, len(c.later))
-			for _, e := range c.later {
-				times = append(times, e.at)
-			}
-			sort.Slice(times, func(i, j int) bool { return times[i].Before(times[j]) })
-			cutoff = times[len(times)/2]
-			for k, e := range c.later {
-				if !e.at.After(cutoff) {
-					delete(c.later, k)
-				}
-			}
+		for c.laterCap > 0 && len(c.later) >= c.laterCap && len(c.laterSeq) > 0 {
+			oldest := c.laterSeq[0]
+			c.laterSeq = c.laterSeq[1:]
+			delete(c.later, oldest)
 		}
+	}
+	if _, exists := c.later[key]; !exists {
+		c.laterSeq = append(c.laterSeq, key)
 	}
 	c.later[key] = &cachedEvent{ev: ev, at: now}
 }
@@ -455,6 +478,16 @@ func (c *Conn) evictExpiredLocked(now time.Time) {
 		if e.at.Before(deadline) {
 			delete(c.later, k)
 		}
+	}
+	// 队列里可能残留已删除的键，压缩一次，避免无限增长
+	if len(c.laterSeq) > 2*len(c.later)+64 {
+		kept := c.laterSeq[:0]
+		for _, k := range c.laterSeq {
+			if _, ok := c.later[k]; ok {
+				kept = append(kept, k)
+			}
+		}
+		c.laterSeq = kept
 	}
 }
 

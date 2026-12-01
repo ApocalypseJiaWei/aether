@@ -235,6 +235,38 @@ case errors.Is(err, esl.ErrUnavailable):  // no healthy connection in time (retr
 st := pool.Stats() // st.Ready, st.ReadyConns, st.LastError, ...
 ```
 
+## Watchdog and Capacity
+
+Two knobs matter when the pool runs for months under load:
+
+```go
+pool, _ := esl.NewPool(ctx, esl.PoolConfig{
+    Addr: addr, Password: pwd,
+    Size:            30,   // capacity = Size × MaxCallsPerConn
+    MaxCallsPerConn: 100,
+    WatchdogUnhealthy: 2 * time.Minute, // replace a slot wedged longer than this
+    // Narrow the event subscription: every connection receives every event
+    // of the whole switch, so "event plain ALL" multiplies event traffic by
+    // the number of connections.
+    Events: []string{"CHANNEL_ANSWER", "CHANNEL_HANGUP_COMPLETE", "CHANNEL_BRIDGE"},
+})
+```
+
+Measured on a real switch + real SIP softphone (10s per step, 4 connections):
+
+| Target CPS | Calls | Failures | Achieved | Answer p99 | Events / call |
+|---|---|---|---|---|---|
+| 50 | 500 | 0 | 49.9/s | 28ms | 16.4 |
+| 100 | 1000 | 0 | 99.9/s | 28ms | 14.0 |
+| 200 | 2000 | 0 | 199.5/s | 25ms | 11.4 |
+
+Sizing rule: `peak concurrency = call rate × call duration`, so 50 CPS with
+60-second calls needs `Size × MaxCallsPerConn ≥ 3000`. Watch
+`Stats().EventsReceived` (it grows with connection count) and
+`Stats().WatchdogReplacements` (should stay at 0).
+
+Design notes and the capacity model: [reports/watchdog-and-capacity-2026-12-01.md](reports/watchdog-and-capacity-2026-12-01.md).
+
 ## Liveness, Reconnect and Timeouts
 
 TCP being open proves nothing about FreeSWITCH being able to serve events. A

@@ -90,6 +90,11 @@ docker run --rm --name aether-softphone-lab --network "container:$FS_CONTAINER" 
   -e AETHER_SIP_MANUAL_URI="sofia/internal/sip:1001@${FS_IP}:5081" \
   -e AETHER_SIP_BUSY_URI="sofia/internal/sip:1002@${FS_IP}:5082" \
   -e AETHER_SIP_EARLY_URI="sofia/internal/sip:1003@${FS_IP}:5083" \
+  -e AETHER_MIN_EVENTS="${AETHER_MIN_EVENTS:-}" \
+  -e AETHER_CPS="${AETHER_CPS:-}" \
+  -e AETHER_CPS_DURATION="${AETHER_CPS_DURATION:-}" \
+  -e AETHER_POOL_CONNS="${AETHER_POOL_CONNS:-}" \
+  -e AETHER_POOL_MAXCALLS="${AETHER_POOL_MAXCALLS:-}" \
   -e FS_ADDR=127.0.0.1:8021 \
   -v "$WORK":/work \
   --entrypoint /opt/aether/lab.sh \

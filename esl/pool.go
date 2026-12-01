@@ -60,6 +60,9 @@ type Pool struct {
 	// disconnect), waking up WaitReady / acquire.
 	stateCh chan struct{}
 
+	// replacements counts connections replaced by the watchdog.
+	replacements atomic.Int64
+
 	ctx    context.Context
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
@@ -71,6 +74,9 @@ type poolSlot struct {
 	connecting bool      // a dial is in flight
 	lastErr    error     // last dial error (diagnostics)
 	since      time.Time // when the current connection was established
+	// unhealthySince marks when the slot's connection stopped being usable;
+	// the watchdog replaces connections that stay unusable for too long.
+	unhealthySince time.Time
 }
 
 // PoolConfig configures a Pool.
@@ -105,6 +111,25 @@ type PoolConfig struct {
 	// NewPool waits for the first connection before returning anyway.
 	ConnectTimeout time.Duration
 
+	// WatchdogUnhealthy is how long a slot may stay unusable before the pool
+	// replaces the whole connection (default 2m, 0 disables the watchdog).
+	//
+	// The transport reconnects on its own; the watchdog is the last line of
+	// defence for the pathological case where a Conn is wedged (e.g. its
+	// reconnect loop stopped making progress). Replacement is safe: the old
+	// Conn is closed first, so it cannot keep reconnecting in parallel.
+	WatchdogUnhealthy time.Duration
+
+	// WatchdogInterval is how often the watchdog inspects slots (default 5s).
+	WatchdogInterval time.Duration
+
+	// Events limits the server-side event subscription. Empty means
+	// "event plain ALL", which delivers every event of the whole switch to
+	// every connection — fine for small deployments, expensive at high CPS
+	// (events are delivered once per connection). At scale set the exact list
+	// you need, e.g. []string{"CHANNEL_ANSWER", "CHANNEL_HANGUP_COMPLETE"}.
+	Events []string
+
 	// Reconnect config (nil uses defaults).
 	Reconnect *ReconnectConfig
 
@@ -138,12 +163,14 @@ type Logger interface {
 }
 
 const (
-	defaultPoolSize        = 4
-	defaultMaxCallsPerConn = 50
-	defaultCommandTimeout  = 15 * time.Second
-	defaultConnectTimeout  = 5 * time.Second
-	slotRetryInitial       = 100 * time.Millisecond
-	slotRetryMax           = 5 * time.Second
+	defaultPoolSize          = 4
+	defaultMaxCallsPerConn   = 50
+	defaultCommandTimeout    = 15 * time.Second
+	defaultConnectTimeout    = 5 * time.Second
+	slotRetryInitial         = 100 * time.Millisecond
+	slotRetryMax             = 5 * time.Second
+	defaultWatchdogUnhealthy = 2 * time.Minute
+	defaultWatchdogInterval  = 5 * time.Second
 )
 
 // NewPool creates a Pool and starts connecting in the background.
@@ -169,6 +196,12 @@ func NewPool(ctx context.Context, cfg PoolConfig) (*Pool, error) {
 	}
 	if cfg.ConnectTimeout <= 0 {
 		cfg.ConnectTimeout = defaultConnectTimeout
+	}
+	if cfg.WatchdogInterval <= 0 {
+		cfg.WatchdogInterval = defaultWatchdogInterval
+	}
+	if cfg.WatchdogUnhealthy < 0 {
+		cfg.WatchdogUnhealthy = 0
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -213,6 +246,7 @@ func (p *Pool) supervise() {
 		default:
 		}
 
+		p.watchdog()
 		connected := p.dialMissingSlots()
 
 		// Reset backoff once at least one connection is up (partial health is
@@ -285,6 +319,7 @@ func (p *Pool) dialSlot(slot *poolSlot) {
 		Reconnect:      p.config.Reconnect,
 		TCP:            p.config.TCP,
 		CommandTimeout: p.config.CommandTimeout,
+		Events:         p.config.Events,
 	})
 
 	p.mu.Lock()
@@ -315,6 +350,57 @@ func (p *Pool) dialSlot(slot *poolSlot) {
 	p.mu.Unlock()
 
 	p.signalState()
+}
+
+// watchdog replaces connections that have been unusable for too long.
+//
+// The transport normally recovers by itself; this exists for the pathological
+// case where it does not (wedged reconnect loop, half-dead socket that the
+// heartbeat keeps probing forever). Replacement is: close the old Conn (which
+// stops its goroutines and its reconnect loop) and let the supervisor dial a
+// fresh one into the slot — never two live Conn objects for one slot.
+func (p *Pool) watchdog() {
+	limit := p.config.WatchdogUnhealthy
+	if limit <= 0 {
+		return
+	}
+	now := time.Now()
+
+	var victims []*Conn
+	p.mu.Lock()
+	for _, s := range p.slots {
+		if s.conn == nil {
+			s.unhealthySince = time.Time{}
+			continue
+		}
+		if s.conn.Alive() {
+			s.unhealthySince = time.Time{}
+			continue
+		}
+		// 用有界重连看得见的状态判断：连接不可用就开始计时
+		if s.unhealthySince.IsZero() {
+			s.unhealthySince = now
+			continue
+		}
+		if now.Sub(s.unhealthySince) < limit {
+			continue
+		}
+		victims = append(victims, s.conn)
+		s.conn = nil
+		s.unhealthySince = time.Time{}
+	}
+	p.mu.Unlock()
+
+	for _, old := range victims {
+		if p.config.Logger != nil {
+			p.config.Logger.Printf("esl: watchdog replacing unhealthy connection (unusable for %v)", limit)
+		}
+		_ = old.Close() // 停掉旧 Conn 的所有 goroutine 与重连循环
+		p.replacements.Add(1)
+	}
+	if len(victims) > 0 {
+		p.signalState()
+	}
 }
 
 // signalState wakes up anything waiting on pool readiness.
@@ -567,9 +653,9 @@ func (p *Pool) Stats() PoolStats {
 	defer p.mu.Unlock()
 
 	var (
-		totalCreated, totalActive, totalCmds, totalReconn, totalResubFail int64
-		ready                                                             int
-		lastErr                                                           error
+		totalCreated, totalActive, totalCmds, totalReconn, totalResubFail, totalEvents int64
+		ready                                                                          int
+		lastErr                                                                        error
 	)
 	for _, s := range p.slots {
 		if s.conn == nil {
@@ -584,6 +670,7 @@ func (p *Pool) Stats() PoolStats {
 		totalCmds += st.CmdsSent
 		totalReconn += st.Reconnects
 		totalResubFail += st.ResubscribeFailures
+		totalEvents += st.EventsReceived
 		// 复用 Alive() 判断，避免把正在重连的连接算成就绪
 		if s.conn.Alive() {
 			ready++
@@ -598,16 +685,18 @@ func (p *Pool) Stats() PoolStats {
 	}
 
 	ps := PoolStats{
-		ConnCount:           len(p.slots),
-		CachedEvents:        cached,
-		ReadyConns:          ready,
-		Ready:               ready > 0,
-		CallsCreated:        totalCreated,
-		CallsActive:         totalActive,
-		CmdsSent:            totalCmds,
-		Reconnects:          totalReconn,
-		ResubscribeFailures: totalResubFail,
-		MaxCalls:            p.config.Size * p.config.MaxCallsPerConn,
+		ConnCount:            len(p.slots),
+		CachedEvents:         cached,
+		EventsReceived:       totalEvents,
+		WatchdogReplacements: p.replacements.Load(),
+		ReadyConns:           ready,
+		Ready:                ready > 0,
+		CallsCreated:         totalCreated,
+		CallsActive:          totalActive,
+		CmdsSent:             totalCmds,
+		Reconnects:           totalReconn,
+		ResubscribeFailures:  totalResubFail,
+		MaxCalls:             p.config.Size * p.config.MaxCallsPerConn,
 	}
 	if lastErr != nil {
 		ps.LastError = lastErr.Error()
@@ -623,6 +712,10 @@ type PoolStats struct {
 	// LastError is the most recent dial error, for diagnostics when no
 	// connection is ready.
 	LastError string
+	// WatchdogReplacements counts connections force-replaced after staying
+	// unusable past WatchdogUnhealthy. A steadily growing value means the
+	// transport cannot recover on its own; investigate before raising limits.
+	WatchdogReplacements int64
 
 	CallsCreated int64 // total calls created
 	CallsActive  int64 // currently active calls
@@ -632,6 +725,10 @@ type PoolStats struct {
 	// be restored: the connection is up but receiving no events until the next
 	// successful reconnect. Alert on any increase.
 	ResubscribeFailures int64
+	// EventsReceived is the total number of events read across all connections.
+	// With "event plain ALL" every connection receives every switch event, so
+	// this grows with connection count — watch it when sizing the pool.
+	EventsReceived int64
 	// CachedEvents is the total size of the "arrived before subscribe" caches.
 	// It is bounded by connection count × EventCacheSize, so a monotonically
 	// growing value indicates a bug, not load.
