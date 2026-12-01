@@ -69,6 +69,9 @@ connection.
 
 ### Fixed
 
+- Documentation showed `Cmd.API(...)`, which does not compile — `Cmd` is a type,
+  the ready-to-use value is `CmdVar`. All command-builder examples are now
+  verified to build (`CmdVar.API`, `CmdVar.BGAPI`, `CmdVar.Raw`, ...).
 - **TLS downgrade on reconnect** — reconnects used a plain `net.Dial`, silently
   turning a `tcps` connection into cleartext.
 - **Unbounded memory growth** in the event race cache, the main long-run leak

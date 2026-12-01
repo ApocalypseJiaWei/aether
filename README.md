@@ -169,6 +169,34 @@ Size × MaxCallsPerConn ≥ peak concurrency × 1.3
 | 5k–20k | 100–200 | `Size=4, MaxCallsPerConn=60` |
 | 20k+ | 200+ | `Size=8, MaxCallsPerConn=80`, `EventSize=1` |
 
+## Command builder
+
+Every FreeSWITCH API is reachable, but the common ones have typed builders so
+you never assemble protocol strings by hand:
+
+```go
+// API / bgapi
+resp, _ := conn.Transport().SendCommand(ctx, esl.CmdVar.API("status"))
+resp, _ = conn.Transport().SendCommand(ctx, esl.CmdVar.BGAPI("originate user/1000 &echo"))
+
+// sendmsg with functional options
+cmd := esl.CmdVar.SendMsg("uuid-1234",
+    esl.CallCommand("execute"),
+    esl.ExecuteApp("playback", "/tmp/beep.wav"),
+    esl.EventLock(true),
+)
+resp, _ = conn.Transport().SendCommand(ctx, cmd)
+
+// Conference control
+_ = esl.CmdVar.ConferenceList("3000")
+_ = esl.CmdVar.ConferenceBGdial("3000", "user/1001")
+
+// Escape hatch for anything undocumented
+_ = esl.CmdVar.Raw("api uuid_getvar uuid hold_music")
+```
+
+`Cmd` is a type; `CmdVar` is the ready-to-use value.
+
 ## Connection transparency
 
 The pool guarantees that connection problems do not leak into call logic:
