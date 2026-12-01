@@ -22,6 +22,7 @@ RUN apt-get update \
 WORKDIR /opt/aether
 
 COPY scripts/baresip/entrypoint.sh /opt/aether/entrypoint.sh
-RUN chmod +x /opt/aether/entrypoint.sh
+COPY scripts/baresip/lab.sh /opt/aether/lab.sh
+RUN chmod +x /opt/aether/entrypoint.sh /opt/aether/lab.sh
 
 ENTRYPOINT ["/opt/aether/entrypoint.sh"]

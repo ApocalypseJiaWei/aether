@@ -37,6 +37,27 @@ func sipURI(t *testing.T, env, def string) string {
 	return def
 }
 
+// sipAutoURI/sipManualURI 等是常用拨号串，便于脚本按拓扑注入。
+func sipAutoURI() string {
+	return envOr("AETHER_SIP_AUTO_URI", "sofia/internal/sip:1000@192.168.215.2:5080")
+}
+func sipManualURI() string {
+	return envOr("AETHER_SIP_MANUAL_URI", "sofia/internal/sip:1001@192.168.215.2:5081")
+}
+func sipBusyURI() string {
+	return envOr("AETHER_SIP_BUSY_URI", "sofia/internal/sip:1002@192.168.215.2:5082")
+}
+func sipEarlyURI() string {
+	return envOr("AETHER_SIP_EARLY_URI", "sofia/internal/sip:1003@192.168.215.2:5083")
+}
+
+func envOr(k, def string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return def
+}
+
 // sipPool 建立一个连接到本机 FreeSWITCH 的连接池，并确认软电话测试已启用。
 func sipPool(t *testing.T) *esl.Pool {
 	t.Helper()
@@ -72,7 +93,7 @@ func collect(t *testing.T, ctx context.Context, call *esl.Call, names ...string)
 
 func TestLive_SIPAnswer(t *testing.T) {
 	pool := sipPool(t)
-	uri := sipURI(t, "AETHER_SIP_AUTO_URI", "sofia/internal/sip:1000@192.168.215.2:5080")
+	uri := sipAutoURI()
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 	defer cancel()
 
@@ -149,7 +170,7 @@ func TestLive_SIPAnswer(t *testing.T) {
 
 func TestLive_SIPNoAnswer(t *testing.T) {
 	pool := sipPool(t)
-	uri := sipURI(t, "AETHER_SIP_MANUAL_URI", "sofia/internal/sip:1001@192.168.215.2:5081")
+	uri := sipManualURI()
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 	defer cancel()
 
@@ -197,7 +218,7 @@ func TestLive_SIPNoAnswer(t *testing.T) {
 
 func TestLive_SIPEarlyMedia(t *testing.T) {
 	pool := sipPool(t)
-	uri := sipURI(t, "AETHER_SIP_EARLY_URI", "sofia/internal/sip:1002@192.168.215.2:5082")
+	uri := sipEarlyURI()
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
 	defer cancel()
 
@@ -249,7 +270,7 @@ func TestLive_SIPEarlyMedia(t *testing.T) {
 
 func TestLive_SIPConcurrent(t *testing.T) {
 	pool := sipPool(t)
-	uri := sipURI(t, "AETHER_SIP_AUTO_URI", "sofia/internal/sip:1000@192.168.215.2:5080")
+	uri := sipAutoURI()
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
@@ -332,12 +353,20 @@ func TestLive_SIPRegisterAndDialExtension(t *testing.T) {
 	}
 	defer call.Close()
 
-	// 1. 交换机侧必须能查到该分机的注册联系地址
-	contact, err := call.API(ctx, "sofia_contact "+ext)
-	if err != nil {
-		t.Fatalf("查询注册失败: %v", err)
+	// 1. 交换机侧必须能查到该分机的注册联系地址（注册可能有秒级延迟，重试）
+	var contact string
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		v, err := call.API(ctx, "sofia_contact "+ext)
+		if err != nil {
+			t.Fatalf("查询注册失败: %v", err)
+		}
+		contact = strings.TrimSpace(v)
+		if strings.Contains(contact, "sip:") && !strings.Contains(contact, "error") {
+			break
+		}
+		time.Sleep(200 * time.Millisecond)
 	}
-	contact = strings.TrimSpace(contact)
 	if !strings.Contains(contact, "sip:") || strings.Contains(contact, "error") {
 		t.Fatalf("分机 %s 未注册，sofia_contact 返回: %q", ext, contact)
 	}
@@ -355,7 +384,13 @@ func TestLive_SIPRegisterAndDialExtension(t *testing.T) {
 
 	waitCtx, cancelWait := context.WithTimeout(ctx, 20*time.Second)
 	defer cancelWait()
-	_, seen := collect(t, waitCtx, call, "CHANNEL_ANSWER")
+	// 若这里失败，把挂断原因带出来，便于判断是"未注册/拒接/超时"
+	ev, seen := collect(t, waitCtx, call, "CHANNEL_ANSWER", "CHANNEL_HANGUP_COMPLETE")
+	if ev.Name() != "CHANNEL_ANSWER" {
+		info := &esl.HangupInfo{}
+		info.FromEvent(ev)
+		t.Fatalf("按分机号呼叫未接通: cause=%s Q850=%s 事件=%v", info.Cause, info.Q850, seen)
+	}
 
 	// 3. 确认真的是 SDP 协商出来的 SIP 通话
 	codec, _ := call.API(ctx, "uuid_getvar "+call.UUID()+" read_codec")
