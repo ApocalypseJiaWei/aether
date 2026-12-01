@@ -4,8 +4,13 @@
 #   - 与 FreeSWITCH 共享网络命名空间（SIP/RTP 全走 127.0.0.1，无需改 FS 的对外地址）
 #   - 与 aether 测试进程同处一个容器，通过 ctrl_tcp 驱动接听/挂断
 #
-# 构建：docker build -t aether-baresip:1 -f scripts/baresip/Dockerfile .
-FROM freeswitch-custom:v1.11.1
+# 构建：docker build -t aether-baresip:1 --build-arg BASE_IMAGE=<你的FS镜像> \
+#            -f scripts/baresip/Dockerfile .
+#
+# BASE_IMAGE 需要是 Debian 系（有 apt）且自带 FreeSWITCH 的镜像；
+# 测试脚本默认用 FS_IMAGE / BASE_IMAGE 环境变量覆盖，避免绑定私有镜像名。
+ARG BASE_IMAGE=freeswitch-custom:v1.11.1
+FROM ${BASE_IMAGE}
 
 USER root
 

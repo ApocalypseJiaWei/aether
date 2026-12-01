@@ -110,7 +110,9 @@ type CommandError struct {
 	Reason  string
 }
 
-func (e *CommandError) Error() string { return fmt.Sprintf("command '%s' failed: %s", e.Command, e.Reason) }
+func (e *CommandError) Error() string {
+	return fmt.Sprintf("command '%s' failed: %s", e.Command, e.Reason)
+}
 
 // DisconnectError is returned when the connection is lost during an operation.
 type DisconnectError struct {

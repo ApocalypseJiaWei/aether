@@ -90,7 +90,7 @@ type hasRemoteAddr interface {
 // Connection.ReadEvent(), etc. to work with the new Transport.
 type LegacyConn struct {
 	Transport
-	remoteAddr   string
+	remoteAddr  string
 	legacyCmdCh chan *Event
 	legacyAPICh chan *Event
 }
@@ -102,10 +102,10 @@ func NewLegacyConn(t Transport) *LegacyConn {
 		addr = ra.RemoteAddr()
 	}
 	return &LegacyConn{
-		Transport:    t,
-		remoteAddr:   addr,
-		legacyCmdCh:  make(chan *Event),
-		legacyAPICh:  make(chan *Event),
+		Transport:   t,
+		remoteAddr:  addr,
+		legacyCmdCh: make(chan *Event),
+		legacyAPICh: make(chan *Event),
 	}
 }
 

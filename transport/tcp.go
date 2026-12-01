@@ -421,12 +421,12 @@ func (t *TCPTransport) Events() <-chan *RawResponse {
 // Close gracefully shuts down the transport.
 //
 // Order:
-//   1. Set alive=false (stops reconnect attempts)
-//   2. Cancel context (signals reconnectLoop)
-//   3. Send "exit" to FreeSWITCH
-//   4. Close TCP connection (triggers readLoop exit)
-//   5. Wait for all goroutines
-//   6. Close internal channels
+//  1. Set alive=false (stops reconnect attempts)
+//  2. Cancel context (signals reconnectLoop)
+//  3. Send "exit" to FreeSWITCH
+//  4. Close TCP connection (triggers readLoop exit)
+//  5. Wait for all goroutines
+//  6. Close internal channels
 func (t *TCPTransport) Close() error {
 	if !t.closed.CompareAndSwap(false, true) {
 		return nil // already closed
@@ -690,11 +690,11 @@ func (t *TCPTransport) reconnectLoop() {
 //
 // Sequence (deliberately split so the lock is never held across I/O):
 //
-//	1. close the old socket and wait for the old readLoop to exit
-//	2. dial + ESL handshake on local state, with DialTimeout and the retained
-//	   TLS config — a secure connection must never come back as plaintext
-//	3. swap the new connection in under the lock, drain stale replies, and
-//	   start the new readLoop
+//  1. close the old socket and wait for the old readLoop to exit
+//  2. dial + ESL handshake on local state, with DialTimeout and the retained
+//     TLS config — a secure connection must never come back as plaintext
+//  3. swap the new connection in under the lock, drain stale replies, and
+//     start the new readLoop
 func (t *TCPTransport) reconnect() error {
 	// 1. Tear down the dead generation.
 	if c := t.currentConn(); c != nil {
