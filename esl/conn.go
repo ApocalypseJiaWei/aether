@@ -11,6 +11,7 @@ package esl
 
 import (
 	"context"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -39,7 +40,14 @@ type Conn struct {
 	// Event routing
 	mu          sync.RWMutex
 	subscribers map[string]*subscription // Unique-ID → channel
-	later       map[string]*Event        // race cache (event arrived before Subscribe)
+
+	// later 是「订阅前到达的事件」竞态缓存。它是长稳最容易出问题的地方：
+	// 连接订阅了 event plain ALL，会看到整台交换机的所有事件，如果不加限
+	// 制，每个历史 UUID 都会永久驻留一份完整事件（长期运行 = 内存持续增长）。
+	// 因此这里同时限制容量与存活时间。
+	later    map[string]*cachedEvent
+	laterTTL time.Duration
+	laterCap int
 
 	// Server-side filters ("header value"). They live on the connection and
 	// are therefore lost when the TCP connection is replaced; keep them so the
@@ -64,6 +72,12 @@ type Conn struct {
 	resubscribeFailures atomic.Int64
 }
 
+// cachedEvent 是竞态缓存里的一条事件：带上写入时间以便按 TTL 淘汰。
+type cachedEvent struct {
+	ev *Event
+	at time.Time
+}
+
 // ConnConfig configures a connection.
 type ConnConfig struct {
 	Addr     string
@@ -78,6 +92,14 @@ type ConnConfig struct {
 	// CommandTimeout is the default deadline for commands whose context has
 	// none (default 15s). Keeps a lost reply from blocking a call forever.
 	CommandTimeout time.Duration
+
+	// EventCacheTTL bounds how long an event is kept for the
+	// "arrived before subscribe" race (default 5s). 0 disables the cache
+	// timestamping (entries only bounded by EventCacheSize).
+	EventCacheTTL time.Duration
+
+	// EventCacheSize caps the number of cached events (default 1024).
+	EventCacheSize int
 }
 
 // ReconnectConfig holds reconnection parameters.
@@ -95,12 +117,17 @@ func NewConn(tr transport.Transport) *Conn {
 	c := &Conn{
 		tr:          tr,
 		subscribers: make(map[string]*subscription),
-		later:       make(map[string]*Event, 64),
+		later:       make(map[string]*cachedEvent, 64),
+		laterTTL:    5 * time.Second,
+		laterCap:    1024,
 		ctx:         tctx,
 		cancel:      cancel,
+		cmdTimeout:  15 * time.Second,
 	}
 	c.wg.Add(1)
 	go c.eventLoop()
+	c.wg.Add(1)
+	go c.sweepLater()
 	return c
 }
 
@@ -133,11 +160,21 @@ func Dial(ctx context.Context, cfg ConnConfig) (*Conn, error) {
 	if cmdTimeout <= 0 {
 		cmdTimeout = 15 * time.Second
 	}
+	eventTTL := cfg.EventCacheTTL
+	if eventTTL <= 0 {
+		eventTTL = 5 * time.Second
+	}
+	eventCap := cfg.EventCacheSize
+	if eventCap <= 0 {
+		eventCap = 1024
+	}
 
 	c := &Conn{
 		tr:          t,
 		subscribers: make(map[string]*subscription),
-		later:       make(map[string]*Event, 64),
+		later:       make(map[string]*cachedEvent, 64),
+		laterTTL:    eventTTL,
+		laterCap:    eventCap,
 		ctx:         tctx,
 		cancel:      cancel,
 		cmdTimeout:  cmdTimeout,
@@ -176,6 +213,10 @@ func Dial(ctx context.Context, cfg ConnConfig) (*Conn, error) {
 	// Start event router
 	c.wg.Add(1)
 	go c.eventLoop()
+
+	// 周期性淘汰竞态缓存，避免长期运行时无界增长
+	c.wg.Add(1)
+	go c.sweepLater()
 
 	return c, nil
 }
@@ -287,6 +328,7 @@ func (c *Conn) Stats() ConnStats {
 		CmdsSent:            c.cmdsSent.Load(),
 		Reconnects:          c.reconnects.Load(),
 		ResubscribeFailures: c.resubscribeFailures.Load(),
+		CachedEvents:        int64(c.CachedEvents()),
 	}
 }
 
@@ -309,6 +351,9 @@ type ConnStats struct {
 	// restored — while non-zero, this connection is connected but receives no
 	// events, and the heartbeat will force another reconnect.
 	ResubscribeFailures int64
+	// CachedEvents is the current size of the race cache (bounded, see
+	// EventCacheSize/EventCacheTTL).
+	CachedEvents int64
 }
 
 // ─── subscription ─────────────────────────────────────────────────────────────
@@ -353,7 +398,9 @@ func (c *Conn) eventLoop() {
 			}
 		}
 
-		// Race handling (emit_later): cache events that arrived before subscription
+		// Race handling (emit_later): cache events that arrived before subscription.
+		// 缓存必须有限：连接能看到整台交换机的事件，无限缓存会让长期运行的
+		// 服务内存持续增长。
 		if !dispatched {
 			for _, key := range keys {
 				if key == "" {
@@ -361,13 +408,85 @@ func (c *Conn) eventLoop() {
 				}
 				c.mu.Lock()
 				if _, exists := c.subscribers[key]; !exists {
-					c.later[key] = ev
+					c.putLaterLocked(key, ev)
 				}
 				c.mu.Unlock()
 				break
 			}
 		}
 	}
+}
+
+// putLaterLocked stores a race-cache entry, enforcing size and TTL bounds.
+// Caller must hold c.mu.
+func (c *Conn) putLaterLocked(key string, ev *Event) {
+	now := time.Now()
+
+	// 尺寸到顶：先清过期，仍然满就丢弃最旧的一半（近似 LRU，避免每次插入
+	// 都做全量排序）。
+	if c.laterCap > 0 && len(c.later) >= c.laterCap {
+		c.evictExpiredLocked(now)
+		if len(c.later) >= c.laterCap {
+			cutoff := now
+			// 找出大致的中位时间作为批量淘汰线
+			times := make([]time.Time, 0, len(c.later))
+			for _, e := range c.later {
+				times = append(times, e.at)
+			}
+			sort.Slice(times, func(i, j int) bool { return times[i].Before(times[j]) })
+			cutoff = times[len(times)/2]
+			for k, e := range c.later {
+				if !e.at.After(cutoff) {
+					delete(c.later, k)
+				}
+			}
+		}
+	}
+	c.later[key] = &cachedEvent{ev: ev, at: now}
+}
+
+// evictExpiredLocked drops entries older than the TTL. Caller must hold c.mu.
+func (c *Conn) evictExpiredLocked(now time.Time) {
+	if c.laterTTL <= 0 {
+		return
+	}
+	deadline := now.Add(-c.laterTTL)
+	for k, e := range c.later {
+		if e.at.Before(deadline) {
+			delete(c.later, k)
+		}
+	}
+}
+
+// sweepLater periodically drops expired race-cache entries so a long-idle
+// connection does not keep memory for events nobody will ever subscribe to.
+func (c *Conn) sweepLater() {
+	defer c.wg.Done()
+	interval := c.laterTTL
+	if interval <= 0 || interval > 30*time.Second {
+		interval = 30 * time.Second
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-c.ctx.Done():
+			return
+		case now := <-ticker.C:
+			c.mu.Lock()
+			c.evictExpiredLocked(now)
+			c.mu.Unlock()
+		}
+	}
+}
+
+// CachedEvents returns the number of events currently held by the
+// "arrived before subscribe" race cache. Healthy long-running processes keep
+// this bounded; use it to prove there is no unbounded growth.
+func (c *Conn) CachedEvents() int {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return len(c.later)
 }
 
 // subscribe registers an event channel for a UUID.
@@ -387,7 +506,7 @@ func (c *Conn) subscribe(uuid string) (<-chan *Event, func()) {
 		c.mu.Unlock()
 		go func() {
 			select {
-			case ch <- cached:
+			case ch <- cached.ev:
 			default:
 			}
 		}()

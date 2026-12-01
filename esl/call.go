@@ -2,12 +2,15 @@ package esl
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/ApocalypseJiaWei/aether/transport"
 )
 
 // Call represents a single logical call sharing a Conn's TCP connection.
@@ -80,8 +83,11 @@ func (call *Call) Originate(ctx context.Context, req OriginateRequest) error {
 		req.Timeout = 60
 	}
 
-	// Pre-generate UUID
-	resp, err := call.conn.sendCommand(ctx, "api create_uuid")
+	// Pre-generate UUID.
+	//
+	// 这一步是幂等的前置动作（只是取一个新 UUID），且在连接刚断开/正在重连时
+	// 最容易被撞上。这里重试几次，让业务不必自己处理"刚好赶上重连窗口"。
+	resp, err := call.sendWithRetry(ctx, "api create_uuid")
 	if err != nil {
 		return err
 	}
@@ -274,6 +280,46 @@ func (call *Call) SendMsgWith(ctx context.Context, opts ...SendMsgType) error {
 		opt(headers, &body)
 	}
 	return call.sendMsg(ctx, headers, body)
+}
+
+// sendWithRetry 对幂等命令做短暂重试：连接正在重连时 SendCommand 会立即
+// 返回 ErrNotConnected，稍等即可恢复。非连接类错误不重试。
+func (call *Call) sendWithRetry(ctx context.Context, cmd string) (*transport.RawResponse, error) {
+	const attempts = 8
+	var lastErr error
+	for i := 0; i < attempts; i++ {
+		resp, err := call.conn.sendCommand(ctx, cmd)
+		if err == nil {
+			return resp, nil
+		}
+		lastErr = err
+		if !isRetryableConnErr(err) {
+			return nil, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+	return nil, lastErr
+}
+
+// isRetryableConnErr 判断错误是否来自"连接暂不可用/刚断开"。
+func isRetryableConnErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, transport.ErrNotConnected) || errors.Is(err, ErrConnClosed) {
+		return true
+	}
+	var de *transport.DisconnectError
+	if errors.As(err, &de) {
+		return true
+	}
+	// 连接被关闭时底层返回 EOF / use of closed network connection
+	msg := err.Error()
+	return strings.Contains(msg, "disconnected") || strings.Contains(msg, "EOF")
 }
 
 // sendMsg is the internal implementation with optional body.

@@ -92,7 +92,47 @@ aether 测试进程 ──ESL:8021──> FreeSWITCH ──SIP/RTP──> baresi
 | 命令无默认超时 | 丢包场景业务线程永久挂住 | `CommandTimeout`（默认 15s） |
 | 池只认"有连接"，不认"连接是否健康" | 重连窗口内派发死连接 | 以 `Alive()` 判定就绪，等待而非报错 |
 
-## 六、尚未覆盖 / 后续
+## 六、长期运行（可长期持有连接池吗）
+
+**可以长期持有。池不重建，连接也不轮换**：一个 `Pool` 内部有固定 `Size` 个槽位，
+槽位里的 `Conn` 一经建立便随进程存活；断线由 `Conn` 底层的 `Transport` 自己重连
+（指数退避 + 心跳探活），对外仍是同一个 `Conn` 对象。因此 goroutine 数量与槽位数
+挂钩，不随通话次数增长。
+
+但本次核查发现并修复了两个长稳隐患：
+
+| 隐患 | 后果 | 修复 |
+|---|---|---|
+| 事件竞态缓存 `later` 无界 | 连接订阅了 `event plain ALL`，会看到整台交换机的所有事件；每个历史 UUID 都永久驻留一份完整事件 → **长期运行内存持续增长**（万通/日 ≈ 每天数万条） | 加 TTL（默认 5s）+ 容量上限（默认 1024/连接），后台定时清扫 |
+| `Close()` 期间完成的拨号无人接管 | 新连接带着 readLoop/eventLoop/心跳/重连 4 个 goroutine 永久泄漏 | 拨号 goroutine 纳入 WaitGroup，且池已关闭时立刻关闭新连接 |
+
+同时补了一个"业务无感"细节：`Originate` 的幂等前置步骤（`api create_uuid`）在
+遇到"连接刚断开"时短暂重试，避免刚好赶上重连窗口的呼叫直接失败。
+
+**实测（真机，40 通通话 + 4 次主动断链）：**
+
+```
+goroutine: 基线 13 → 结束 13（增长 0）
+池统计: ready=true readyConns=2 reconnects=12 cachedEvents=133 active=0
+```
+
+新增可观测指标：`PoolStats.CachedEvents`、`ConnStats.CachedEvents`——它是**有界**的
+（连接数 × EventCacheSize），若长期单调上涨即说明有 bug，可作为长稳告警依据。
+
+配套测试：
+- `TestEventCacheBounded`：投入 5000 个不同 UUID，缓存稳定在 125 条（上限 128）
+- `TestEventCacheTTL`：过期后清零
+- `TestEventCacheServesSubscribeRace`：限界后竞态保护仍生效
+- `TestLive_LongRunChurn`：40 通 + 4 次断链，goroutine 零增长
+
+### 长期运行时仍需业务侧注意
+
+- `Call.Close()` 只是释放本地资源，**不会挂断通道**；忘记 `Hangup` 会占着软电话/交换机通道。
+- 需要显式 `Close()` 每个 Call，否则池容量（`sem`）不回收。
+- 断链瞬间**已经在途**的通话会收到可重试错误（`DisconnectError`）；这是语义边界——
+  "连接不可见"覆盖的是新建连接与后续呼叫，不覆盖已经发出的那条命令。
+
+## 七、尚未覆盖 / 后续
 
 - 软电话**主动拒接（486/603）**：可测（`/hangup` 在振铃态），本次未单独成例；
 - DTMF 目前只验证下发执行，未校验软电话侧实际收到；

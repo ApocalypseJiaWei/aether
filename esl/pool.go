@@ -256,6 +256,7 @@ func (p *Pool) dialMissingSlots() int {
 	p.mu.Unlock()
 
 	for _, j := range jobs {
+		p.wg.Add(1)
 		go p.dialSlot(j.slot)
 	}
 
@@ -273,6 +274,8 @@ func (p *Pool) dialMissingSlots() int {
 
 // dialSlot establishes one connection for a slot and records the result.
 func (p *Pool) dialSlot(slot *poolSlot) {
+	defer p.wg.Done()
+
 	ctx, cancel := context.WithTimeout(p.ctx, p.config.ConnectTimeout)
 	defer cancel()
 
@@ -286,6 +289,17 @@ func (p *Pool) dialSlot(slot *poolSlot) {
 
 	p.mu.Lock()
 	slot.connecting = false
+
+	// 拨号是异步的：如果期间池已被关闭，这条新连接必须当场关掉，
+	// 否则它会带着 readLoop/eventLoop/心跳 goroutine 永久泄漏。
+	if p.closed.Load() {
+		p.mu.Unlock()
+		if conn != nil {
+			_ = conn.Close()
+		}
+		return
+	}
+
 	if err != nil {
 		slot.lastErr = err
 		p.mu.Unlock()
@@ -576,8 +590,16 @@ func (p *Pool) Stats() PoolStats {
 		}
 	}
 
+	var cached int64
+	for _, s := range p.slots {
+		if s.conn != nil {
+			cached += int64(s.conn.CachedEvents())
+		}
+	}
+
 	ps := PoolStats{
 		ConnCount:           len(p.slots),
+		CachedEvents:        cached,
 		ReadyConns:          ready,
 		Ready:               ready > 0,
 		CallsCreated:        totalCreated,
@@ -610,5 +632,9 @@ type PoolStats struct {
 	// be restored: the connection is up but receiving no events until the next
 	// successful reconnect. Alert on any increase.
 	ResubscribeFailures int64
-	MaxCalls            int // maximum concurrent calls
+	// CachedEvents is the total size of the "arrived before subscribe" caches.
+	// It is bounded by connection count × EventCacheSize, so a monotonically
+	// growing value indicates a bug, not load.
+	CachedEvents int64
+	MaxCalls     int // maximum concurrent calls
 }
