@@ -41,6 +41,16 @@ type Conn struct {
 	subscribers map[string]*subscription // Unique-ID → channel
 	later       map[string]*Event        // race cache (event arrived before Subscribe)
 
+	// Server-side filters ("header value"). They live on the connection and
+	// are therefore lost when the TCP connection is replaced; keep them so the
+	// reconnect path can replay them and callers never notice.
+	filtersMu sync.Mutex
+	filters   []string
+
+	// cmdTimeout is applied to commands whose ctx carries no deadline, so a
+	// lost reply can never block a call forever.
+	cmdTimeout time.Duration
+
 	// Lifecycle
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -64,6 +74,10 @@ type ConnConfig struct {
 	TCP *transport.TCPConfig
 	// EventBufSize for internal event channel (default 256).
 	EventBufSize int
+
+	// CommandTimeout is the default deadline for commands whose context has
+	// none (default 15s). Keeps a lost reply from blocking a call forever.
+	CommandTimeout time.Duration
 }
 
 // ReconnectConfig holds reconnection parameters.
@@ -115,6 +129,10 @@ func Dial(ctx context.Context, cfg ConnConfig) (*Conn, error) {
 	}
 
 	tctx, cancel := context.WithCancel(context.Background())
+	cmdTimeout := cfg.CommandTimeout
+	if cmdTimeout <= 0 {
+		cmdTimeout = 15 * time.Second
+	}
 
 	c := &Conn{
 		tr:          t,
@@ -122,6 +140,7 @@ func Dial(ctx context.Context, cfg ConnConfig) (*Conn, error) {
 		later:       make(map[string]*Event, 64),
 		ctx:         tctx,
 		cancel:      cancel,
+		cmdTimeout:  cmdTimeout,
 	}
 
 	// Enable reconnect
@@ -137,6 +156,15 @@ func Dial(ctx context.Context, cfg ConnConfig) (*Conn, error) {
 			defer cancel()
 			if _, err := tr.SendCommand(ctx, "event plain ALL"); err != nil {
 				c.resubscribeFailures.Add(1)
+				return nil
+			}
+			// Replay server-side filters: also per-connection state, and losing
+			// them silently would change which events reach the application.
+			for _, f := range c.filterSnapshot() {
+				if _, err := tr.SendCommand(ctx, f); err != nil {
+					c.resubscribeFailures.Add(1)
+					return nil
+				}
 			}
 			return nil
 		})
@@ -169,14 +197,40 @@ func (c *Conn) NewCall(ctx context.Context) *Call {
 //
 //	conn.Filter(ctx, "Unique-ID", "d29a070f-40ff-43d8-8b9d-d369b2389dfe")
 func (c *Conn) Filter(ctx context.Context, header, value string) error {
-	_, err := c.sendCommand(ctx, "filter "+header+" "+value)
-	return err
+	if _, err := c.sendCommand(ctx, "filter "+header+" "+value); err != nil {
+		return err
+	}
+	cmd := "filter " + header + " " + value
+	c.filtersMu.Lock()
+	c.filters = append(c.filters, cmd)
+	c.filtersMu.Unlock()
+	return nil
+}
+
+// filterSnapshot returns a copy of the active server-side filters.
+func (c *Conn) filterSnapshot() []string {
+	c.filtersMu.Lock()
+	defer c.filtersMu.Unlock()
+	out := make([]string, len(c.filters))
+	copy(out, c.filters)
+	return out
 }
 
 // FilterDelete removes a previously set event filter.
 func (c *Conn) FilterDelete(ctx context.Context, header, value string) error {
-	_, err := c.sendCommand(ctx, "filter delete "+header+" "+value)
-	return err
+	if _, err := c.sendCommand(ctx, "filter delete "+header+" "+value); err != nil {
+		return err
+	}
+	cmd := "filter " + header + " " + value
+	c.filtersMu.Lock()
+	for i, f := range c.filters {
+		if f == cmd {
+			c.filters = append(c.filters[:i], c.filters[i+1:]...)
+			break
+		}
+	}
+	c.filtersMu.Unlock()
+	return nil
 }
 
 // newCall creates a Call on this Conn without any pool tracking.
@@ -202,7 +256,17 @@ func (c *Conn) removeCall() {
 }
 
 // sendCommand sends an ESL command and returns the response.
+//
+// If ctx has no deadline, cmdTimeout is applied: a lost reply must surface as a
+// timeout instead of blocking the calling business logic indefinitely.
 func (c *Conn) sendCommand(ctx context.Context, cmd string) (*transport.RawResponse, error) {
+	if c.cmdTimeout > 0 {
+		if _, ok := ctx.Deadline(); !ok {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, c.cmdTimeout)
+			defer cancel()
+		}
+	}
 	c.cmdsSent.Add(1)
 	return c.tr.SendCommand(ctx, cmd)
 }
@@ -228,6 +292,12 @@ func (c *Conn) Stats() ConnStats {
 
 // Transport returns the underlying transport (for advanced use).
 func (c *Conn) Transport() transport.Transport { return c.tr }
+
+// Alive reports whether the underlying connection is currently usable.
+//
+// While the transport is reconnecting this returns false; calls waiting on the
+// pool are held until it recovers, so application code rarely needs this.
+func (c *Conn) Alive() bool { return c.tr.IsAlive() }
 
 // ConnStats holds connection-level counters.
 type ConnStats struct {

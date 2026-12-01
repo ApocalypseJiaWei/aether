@@ -2,6 +2,7 @@ package esl
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -14,6 +15,21 @@ import (
 // It manages multiple TCP connections, distributing Calls across them with
 // round-robin. Each connection can host multiple concurrent calls.
 //
+// # Connection transparency
+//
+// A Pool is designed so that application code never has to reason about the
+// FreeSWITCH connection:
+//
+//   - NewPool never fails because the switch is unreachable; it returns a pool
+//     and keeps (re)connecting in the background. Use WaitReady if the process
+//     must not accept traffic before the first connection is up.
+//   - NewCall blocks until a healthy connection is available (bounded by
+//     AcquireTimeout), so a call is never handed a dead connection.
+//   - Connections reconnect themselves (see TCPConfig.Heartbeat and
+//     ReconnectConfig); the pool only tracks readiness.
+//   - Event subscriptions and server-side filters are restored automatically
+//     after a reconnect.
+//
 // Usage:
 //
 //	pool, _ := esl.NewPool(ctx, esl.PoolConfig{
@@ -23,14 +39,13 @@ import (
 //	})
 //	defer pool.Close()
 //
-//	call := pool.NewCall(ctx)
-//	call.Originate(ctx, esl.OriginateRequest{...})
+//	call, err := pool.NewCall(ctx) // waits for a healthy connection
 type Pool struct {
 	config PoolConfig
 
 	mu    sync.Mutex
-	conns []*Conn // active connections
-	idx   int     // current index for acquire
+	slots []*poolSlot // fixed size, each slot owns at most one Conn
+	idx   int         // round-robin cursor
 
 	closed atomic.Bool
 
@@ -40,6 +55,22 @@ type Pool struct {
 	// connAvailable is signalled when a call is released, waking up
 	// acquire() when all connections are at capacity.
 	connAvailable chan struct{}
+
+	// stateCh is signalled whenever a slot changes state (connect /
+	// disconnect), waking up WaitReady / acquire.
+	stateCh chan struct{}
+
+	ctx    context.Context
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+}
+
+// poolSlot owns one connection slot of the pool.
+type poolSlot struct {
+	conn       *Conn     // nil until a connection has been established
+	connecting bool      // a dial is in flight
+	lastErr    error     // last dial error (diagnostics)
+	since      time.Time // when the current connection was established
 }
 
 // PoolConfig configures a Pool.
@@ -58,10 +89,21 @@ type PoolConfig struct {
 	// Total pool capacity = Size × MaxCallsPerConn.
 	MaxCallsPerConn int
 
-	// AcquireTimeout bounds how long NewCall waits for a free slot.
+	// AcquireTimeout bounds how long NewCall waits for a usable slot
+	// (a healthy connection with capacity).
 	// 0 (default) blocks until a slot frees or ctx is cancelled.
-	// When exceeded, NewCall returns ErrPoolFull.
+	// When exceeded, NewCall returns ErrPoolFull (capacity) or
+	// ErrUnavailable (no healthy connection).
 	AcquireTimeout time.Duration
+
+	// CommandTimeout is the default deadline applied to every ESL command
+	// whose context has no deadline (default 15s). It keeps a single slow or
+	// lost command from blocking a call forever.
+	CommandTimeout time.Duration
+
+	// ConnectTimeout bounds one dial attempt (default 5s) and also how long
+	// NewPool waits for the first connection before returning anyway.
+	ConnectTimeout time.Duration
 
 	// Reconnect config (nil uses defaults).
 	Reconnect *ReconnectConfig
@@ -95,47 +137,231 @@ type Logger interface {
 	Printf(format string, args ...any)
 }
 
-// NewPool creates a new Pool and connects all TCP connections.
+const (
+	defaultPoolSize        = 4
+	defaultMaxCallsPerConn = 50
+	defaultCommandTimeout  = 15 * time.Second
+	defaultConnectTimeout  = 5 * time.Second
+	slotRetryInitial       = 100 * time.Millisecond
+	slotRetryMax           = 5 * time.Second
+)
+
+// NewPool creates a Pool and starts connecting in the background.
+//
+// It does not fail when FreeSWITCH is unreachable: the pool keeps retrying and
+// NewCall waits for a healthy connection. It waits up to ConnectTimeout for the
+// first connection so that the common case (switch is up) returns a usable pool,
+// then returns regardless.
+//
+// Only a cancelled ctx or an unusable configuration produces an error.
 func NewPool(ctx context.Context, cfg PoolConfig) (*Pool, error) {
+	if cfg.Addr == "" {
+		return nil, errors.New("esl: PoolConfig.Addr is required")
+	}
 	if cfg.Size <= 0 {
-		cfg.Size = 4
+		cfg.Size = defaultPoolSize
 	}
 	if cfg.MaxCallsPerConn <= 0 {
-		cfg.MaxCallsPerConn = 50
+		cfg.MaxCallsPerConn = defaultMaxCallsPerConn
+	}
+	if cfg.CommandTimeout <= 0 {
+		cfg.CommandTimeout = defaultCommandTimeout
+	}
+	if cfg.ConnectTimeout <= 0 {
+		cfg.ConnectTimeout = defaultConnectTimeout
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 
+	pctx, cancel := context.WithCancel(context.Background())
 	pool := &Pool{
 		config:        cfg,
-		conns:         make([]*Conn, 0, cfg.Size),
+		slots:         make([]*poolSlot, cfg.Size),
 		sem:           make(chan struct{}, cfg.Size*cfg.MaxCallsPerConn),
 		connAvailable: make(chan struct{}, 1),
+		stateCh:       make(chan struct{}, 1),
+		ctx:           pctx,
+		cancel:        cancel,
+	}
+	for i := range pool.slots {
+		pool.slots[i] = &poolSlot{}
 	}
 
-	// Connect all TCP connections
-	for i := 0; i < cfg.Size; i++ {
-		conn, err := Dial(ctx, ConnConfig{
-			Addr:      cfg.Addr,
-			Password:  cfg.Password,
-			Reconnect: cfg.Reconnect,
-			TCP:       cfg.TCP,
-		})
-		if err != nil {
-			// Close already-opened connections on partial failure
-			pool.Close()
-			return nil, err
-		}
-		pool.conns = append(pool.conns, conn)
-	}
+	// Supervisor keeps every slot connected for the lifetime of the pool.
+	pool.wg.Add(1)
+	go pool.supervise()
+
+	// Give the first connection a bounded head start, but never require it.
+	waitCtx, waitCancel := context.WithTimeout(ctx, cfg.ConnectTimeout)
+	defer waitCancel()
+	_ = pool.WaitReady(waitCtx)
 
 	return pool, nil
 }
 
-// acquire picks a connection using round-robin.
-// When all connections are at capacity, it blocks until one becomes available,
-// AcquireTimeout elapses, or ctx is cancelled.
+// supervise keeps every slot connected: it dials empty slots and forgets dead
+// ones, with exponential backoff. It is the only writer of slot.conn.
+func (p *Pool) supervise() {
+	defer p.wg.Done()
+
+	delay := slotRetryInitial
+	for {
+		select {
+		case <-p.ctx.Done():
+			return
+		default:
+		}
+
+		connected := p.dialMissingSlots()
+
+		// Reset backoff once at least one connection is up (partial health is
+		// normal while the switch restarts).
+		if connected > 0 {
+			delay = slotRetryInitial
+		}
+
+		select {
+		case <-p.ctx.Done():
+			return
+		case <-time.After(delay):
+		}
+
+		if connected == 0 && delay < slotRetryMax {
+			delay *= 2
+			if delay > slotRetryMax {
+				delay = slotRetryMax
+			}
+		}
+	}
+}
+
+// dialMissingSlots dials every slot that has no live connection.
+// It returns how many slots are connected after the attempt.
+func (p *Pool) dialMissingSlots() int {
+	p.mu.Lock()
+	type job struct{ slot *poolSlot }
+	var jobs []job
+	for _, s := range p.slots {
+		if s.conn != nil && s.conn.Alive() {
+			continue
+		}
+		// A dead Conn keeps its transport reconnect loop running; only dial a
+		// fresh Conn when the slot has none at all.
+		if s.conn == nil && !s.connecting {
+			s.connecting = true
+			jobs = append(jobs, job{s})
+		}
+	}
+	p.mu.Unlock()
+
+	for _, j := range jobs {
+		go p.dialSlot(j.slot)
+	}
+
+	// Count live slots (including ones the transport reconnected on its own).
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	n := 0
+	for _, s := range p.slots {
+		if s.conn != nil && s.conn.Alive() {
+			n++
+		}
+	}
+	return n
+}
+
+// dialSlot establishes one connection for a slot and records the result.
+func (p *Pool) dialSlot(slot *poolSlot) {
+	ctx, cancel := context.WithTimeout(p.ctx, p.config.ConnectTimeout)
+	defer cancel()
+
+	conn, err := Dial(ctx, ConnConfig{
+		Addr:           p.config.Addr,
+		Password:       p.config.Password,
+		Reconnect:      p.config.Reconnect,
+		TCP:            p.config.TCP,
+		CommandTimeout: p.config.CommandTimeout,
+	})
+
+	p.mu.Lock()
+	slot.connecting = false
+	if err != nil {
+		slot.lastErr = err
+		p.mu.Unlock()
+		if p.config.Logger != nil {
+			p.config.Logger.Printf("esl: pool dial %s failed: %v", p.config.Addr, err)
+		}
+		p.signalState()
+		return
+	}
+	slot.conn = conn
+	slot.lastErr = nil
+	slot.since = time.Now()
+	p.mu.Unlock()
+
+	p.signalState()
+}
+
+// signalState wakes up anything waiting on pool readiness.
+func (p *Pool) signalState() {
+	select {
+	case p.stateCh <- struct{}{}:
+	default:
+	}
+}
+
+// WaitReady blocks until at least one connection is ready.
 //
-// Returns ErrPoolClosed if the pool is closed, ErrPoolFull if
-// AcquireTimeout elapses while waiting for a slot.
+// Applications that must not accept traffic before FreeSWITCH is reachable can
+// use it instead of failing on a connection error:
+//
+//	if err := pool.WaitReady(ctx); err != nil { ... }
+func (p *Pool) WaitReady(ctx context.Context) error {
+	ticker := time.NewTicker(20 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if p.Ready() {
+			return nil
+		}
+		if p.closed.Load() {
+			return ErrPoolClosed
+		}
+		select {
+		case <-p.ctx.Done():
+			return ErrPoolClosed
+		case <-p.stateCh:
+		case <-ticker.C:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+// Ready reports whether at least one connection is usable.
+func (p *Pool) Ready() bool { return p.readyCount() > 0 }
+
+func (p *Pool) readyCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	n := 0
+	for _, s := range p.slots {
+		if s.conn != nil && s.conn.Alive() {
+			n++
+		}
+	}
+	return n
+}
+
+// acquire picks a healthy connection using round-robin.
+//
+// It blocks while no connection is healthy (bounded by AcquireTimeout) so that
+// callers are never handed a dead connection, and blocks while all healthy
+// connections are at capacity.
+//
+// Returns ErrPoolClosed if the pool is closed, ErrUnavailable if no healthy
+// connection appeared in time, ErrPoolFull if every healthy connection stayed
+// at capacity.
 func (p *Pool) acquire(ctx context.Context) (*Conn, error) {
 	if p.closed.Load() {
 		return nil, ErrPoolClosed
@@ -149,29 +375,36 @@ func (p *Pool) acquire(ctx context.Context) (*Conn, error) {
 	}
 
 	for {
-		p.mu.Lock()
-		if len(p.conns) == 0 {
-			p.mu.Unlock()
+		if p.closed.Load() {
 			return nil, ErrPoolClosed
 		}
 
-		// Try each connection once
-		for i := 0; i < len(p.conns); i++ {
-			idx := (p.idx + i) % len(p.conns)
-			conn := p.conns[idx]
-			if conn.callsActive.Load() < int64(p.config.MaxCallsPerConn) {
-				p.idx = (idx + 1) % len(p.conns)
+		p.mu.Lock()
+		healthy := 0
+		for i := 0; i < len(p.slots); i++ {
+			idx := (p.idx + i) % len(p.slots)
+			slot := p.slots[idx]
+			if slot.conn == nil || !slot.conn.Alive() {
+				continue
+			}
+			healthy++
+			if slot.conn.callsActive.Load() < int64(p.config.MaxCallsPerConn) {
+				p.idx = (idx + 1) % len(p.slots)
+				conn := slot.conn
 				p.mu.Unlock()
 				return conn, nil
 			}
 		}
 		p.mu.Unlock()
 
-		// All connections at capacity — wait for a release
 		select {
+		case <-p.stateCh:
 		case <-p.connAvailable:
-			continue
+		case <-time.After(20 * time.Millisecond):
 		case <-timeoutCh:
+			if healthy == 0 {
+				return nil, ErrUnavailable
+			}
 			return nil, ErrPoolFull
 		case <-ctx.Done():
 			return nil, ctx.Err()
@@ -191,22 +424,32 @@ func (p *Pool) release(conn *Conn) {
 
 // NewCall creates a new Call from the pool.
 //
-// Returns ErrPoolClosed if the pool has been shut down, or ErrPoolFull if
-// AcquireTimeout elapses while waiting for a free slot.
-// Blocks until a connection slot is available or ctx is cancelled.
+// It waits until a healthy connection has capacity (bounded by
+// AcquireTimeout), so callers never see a connection-level failure: a
+// temporarily unreachable FreeSWITCH shows up as a bounded wait, then as
+// ErrUnavailable.
 func (p *Pool) NewCall(ctx context.Context) (*Call, error) {
 	if p.closed.Load() {
 		return nil, ErrPoolClosed
 	}
 
-	// Acquire global semaphore slot
+	// Acquire the global capacity slot. This must honour AcquireTimeout too,
+	// otherwise "pool is full" would surface as a generic ctx timeout instead
+	// of the retryable ErrPoolFull the caller can act on.
+	var fullTimeout <-chan time.Time
+	if p.config.AcquireTimeout > 0 {
+		timer := time.NewTimer(p.config.AcquireTimeout)
+		defer timer.Stop()
+		fullTimeout = timer.C
+	}
 	select {
 	case p.sem <- struct{}{}:
+	case <-fullTimeout:
+		return nil, ErrPoolFull
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
 
-	// Round-robin pick a connection (waits if all at capacity)
 	conn, err := p.acquire(ctx)
 	if err != nil {
 		<-p.sem // release on failure
@@ -234,16 +477,22 @@ func (p *Pool) Close() error {
 	if !p.closed.CompareAndSwap(false, true) {
 		return nil
 	}
+	p.cancel() // stops the supervisor and every slot dial
 
 	p.mu.Lock()
-	conns := p.conns
-	p.conns = nil
+	conns := make([]*Conn, 0, len(p.slots))
+	for _, s := range p.slots {
+		if s.conn != nil {
+			conns = append(conns, s.conn)
+			s.conn = nil
+		}
+	}
 	p.mu.Unlock()
 
 	for _, conn := range conns {
 		conn.Close()
 	}
-
+	p.wg.Wait()
 	return nil
 }
 
@@ -256,20 +505,20 @@ func (p *Pool) Shutdown(ctx context.Context) error {
 	if !p.closed.CompareAndSwap(false, true) {
 		return nil
 	}
+	p.cancel()
 
 	// Wait for all active calls to complete (poll with 50ms interval)
 	for {
-		allDone := true
+		busy := 0
 		p.mu.Lock()
-		for _, conn := range p.conns {
-			if conn.callsActive.Load() > 0 {
-				allDone = false
-				break
+		for _, s := range p.slots {
+			if s.conn != nil {
+				busy += int(s.conn.callsActive.Load())
 			}
 		}
 		p.mu.Unlock()
 
-		if allDone {
+		if busy == 0 {
 			break
 		}
 
@@ -282,14 +531,19 @@ func (p *Pool) Shutdown(ctx context.Context) error {
 
 closeConns:
 	p.mu.Lock()
-	conns := p.conns
-	p.conns = nil
+	conns := make([]*Conn, 0, len(p.slots))
+	for _, s := range p.slots {
+		if s.conn != nil {
+			conns = append(conns, s.conn)
+			s.conn = nil
+		}
+	}
 	p.mu.Unlock()
 
 	for _, conn := range conns {
 		conn.Close()
 	}
-
+	p.wg.Wait()
 	return nil
 }
 
@@ -298,18 +552,34 @@ func (p *Pool) Stats() PoolStats {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
-	var totalCreated, totalActive, totalCmds, totalReconn, totalResubFail int64
-	for _, conn := range p.conns {
-		s := conn.Stats()
-		totalCreated += s.CallsCreated
-		totalActive += s.CallsActive
-		totalCmds += s.CmdsSent
-		totalReconn += s.Reconnects
-		totalResubFail += s.ResubscribeFailures
+	var (
+		totalCreated, totalActive, totalCmds, totalReconn, totalResubFail int64
+		ready                                                             int
+		lastErr                                                           error
+	)
+	for _, s := range p.slots {
+		if s.conn == nil {
+			if s.lastErr != nil {
+				lastErr = s.lastErr
+			}
+			continue
+		}
+		st := s.conn.Stats()
+		totalCreated += st.CallsCreated
+		totalActive += st.CallsActive
+		totalCmds += st.CmdsSent
+		totalReconn += st.Reconnects
+		totalResubFail += st.ResubscribeFailures
+		// 复用 Alive() 判断，避免把正在重连的连接算成就绪
+		if s.conn.Alive() {
+			ready++
+		}
 	}
 
-	return PoolStats{
-		ConnCount:           len(p.conns),
+	ps := PoolStats{
+		ConnCount:           len(p.slots),
+		ReadyConns:          ready,
+		Ready:               ready > 0,
 		CallsCreated:        totalCreated,
 		CallsActive:         totalActive,
 		CmdsSent:            totalCmds,
@@ -317,11 +587,21 @@ func (p *Pool) Stats() PoolStats {
 		ResubscribeFailures: totalResubFail,
 		MaxCalls:            p.config.Size * p.config.MaxCallsPerConn,
 	}
+	if lastErr != nil {
+		ps.LastError = lastErr.Error()
+	}
+	return ps
 }
 
 // PoolStats holds pool-level statistics.
 type PoolStats struct {
-	ConnCount    int   // number of active TCP connections
+	ConnCount  int  // configured connection slots
+	ReadyConns int  // connections currently usable
+	Ready      bool // ReadyConns > 0
+	// LastError is the most recent dial error, for diagnostics when no
+	// connection is ready.
+	LastError string
+
 	CallsCreated int64 // total calls created
 	CallsActive  int64 // currently active calls
 	CmdsSent     int64 // total commands sent

@@ -424,6 +424,12 @@ func (call *Call) Consume() {
 
 // ─── Accessors ─────────────────────────────────────────────────────────────────
 
+// Conn returns the underlying connection.
+//
+// This is an escape hatch for diagnostics and tests; normal business code never
+// needs it — the pool handles connection loss transparently.
+func (call *Call) Conn() *Conn { return call.conn }
+
 // UUID returns the call's bound UUID, or "" if not yet originated.
 func (call *Call) UUID() string { return call.uuid }
 

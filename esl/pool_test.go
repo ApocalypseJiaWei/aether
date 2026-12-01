@@ -14,11 +14,11 @@ import (
 
 // mockTransport implements transport.Transport for testing without FreeSWITCH.
 type mockTransport struct {
-	mu       sync.Mutex
-	alive    bool
-	closed   bool
-	events   chan *esl.Event
-	cmdSeq   int
+	mu     sync.Mutex
+	alive  bool
+	closed bool
+	events chan *esl.Event
+	cmdSeq int
 }
 
 func newMockTransport() *mockTransport {

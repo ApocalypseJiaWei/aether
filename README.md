@@ -200,6 +200,41 @@ resp, _ = tr.SendCommand(ctx, Cmd.ConferenceOriginate("3000", "loopback/1000"))
 resp, _ = tr.SendCommand(ctx, Cmd.Raw("api uuid_getvar uuid hold_music"))
 ```
 
+## Connection Transparency
+
+Application code should never have to think about the ESL connection. The pool
+guarantees:
+
+- `NewPool` succeeds even when FreeSWITCH is down; connections are established
+  (and re-established) in the background. Use `pool.WaitReady(ctx)` if the
+  process must not take traffic before the first connection is up.
+- `NewCall` waits for a *healthy* connection (bounded by `AcquireTimeout`) and
+  never hands out a connection that is reconnecting.
+- Event subscriptions **and** server-side filters are replayed after a
+  reconnect, so the set of events your code sees does not silently change.
+- Every command has a default deadline (`CommandTimeout`, 15s) even when the
+  caller's context has none.
+
+```go
+pool, _ := esl.NewPool(ctx, esl.PoolConfig{
+    Addr: "127.0.0.1:8021", Password: "ClueCon", Size: 4,
+    MaxCallsPerConn: 60,
+    AcquireTimeout:  5 * time.Second,  // NewCall gives up after this
+    CommandTimeout:  15 * time.Second, // per-command safety net
+})
+
+// Optional: block until FreeSWITCH is reachable.
+if err := pool.WaitReady(ctx); err != nil { /* ctx cancelled / pool closed */ }
+
+call, err := pool.NewCall(ctx) // blocks across reconnects instead of failing
+switch {
+case errors.Is(err, esl.ErrPoolFull):     // all connections at capacity
+case errors.Is(err, esl.ErrUnavailable):  // no healthy connection in time (retryable)
+}
+
+st := pool.Stats() // st.Ready, st.ReadyConns, st.LastError, ...
+```
+
 ## Liveness, Reconnect and Timeouts
 
 TCP being open proves nothing about FreeSWITCH being able to serve events. A

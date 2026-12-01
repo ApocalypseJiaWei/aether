@@ -7,9 +7,14 @@ var (
 	// ErrPoolClosed is returned when operating on a closed Pool.
 	ErrPoolClosed = errors.New("esl: pool closed")
 
-	// ErrPoolFull is returned when the pool has reached MaxCalls and
-	// AcquireTimeout is exceeded.
+	// ErrPoolFull is returned when every healthy connection is at
+	// MaxCallsPerConn and AcquireTimeout is exceeded.
 	ErrPoolFull = errors.New("esl: pool full")
+
+	// ErrUnavailable is returned when AcquireTimeout elapses while no
+	// connection to FreeSWITCH is healthy at all. It is retryable: the pool
+	// keeps reconnecting in the background.
+	ErrUnavailable = errors.New("esl: FreeSWITCH unavailable (no healthy connection)")
 
 	// ErrCallClosed is returned when operating on a closed Call.
 	ErrCallClosed = errors.New("esl: call closed")

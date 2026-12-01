@@ -337,7 +337,7 @@ func TestCall_OriginateRequest_Fields(t *testing.T) {
 		Timeout:        30,
 		AsyncOriginate: true,
 		Variables: map[string]string{
-			"continue_on_fail":   "true",
+			"continue_on_fail":    "true",
 			"hangup_after_bridge": "true",
 		},
 	}
@@ -396,9 +396,9 @@ func TestEvent_Methods(t *testing.T) {
 	defer mock.Close()
 
 	mock.emitEvent("CHANNEL_CREATE", map[string]string{
-		"Event-Sequence":   "42",
-		"Channel-State":    "CS_NEW",
-		"Caller-Number":    "1000",
+		"Event-Sequence": "42",
+		"Channel-State":  "CS_NEW",
+		"Caller-Number":  "1000",
 	})
 
 	raw := <-mock.Events()
