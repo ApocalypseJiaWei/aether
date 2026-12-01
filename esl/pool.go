@@ -758,15 +758,20 @@ func (p *Pool) Stats() PoolStats {
 	}
 
 	var cached int64
+	var fsVersion string
 	for _, s := range p.slots {
 		if s.conn != nil {
 			cached += int64(s.conn.CachedEvents())
+			if fsVersion == "" {
+				fsVersion = s.conn.FSVersion()
+			}
 		}
 	}
 
 	ps := PoolStats{
 		ConnCount:            len(p.slots),
 		CachedEvents:         cached,
+		FSVersion:            fsVersion,
 		EventsReceived:       totalEvents,
 		WatchdogReplacements: p.replacements.Load(),
 		ReadyConns:           ready,
@@ -813,6 +818,9 @@ type PoolStats struct {
 	// With "event plain ALL" every connection receives every switch event, so
 	// this grows with connection count — watch it when sizing the pool.
 	EventsReceived int64
+	// FSVersion is the FreeSWITCH version of the first connected node.
+	// Confirm it against docs/COMPATIBILITY.md before upgrading FreeSWITCH.
+	FSVersion string
 	// CachedEvents is the total size of the "arrived before subscribe" caches.
 	// It is bounded by connection count × EventCacheSize, so a monotonically
 	// growing value indicates a bug, not load.

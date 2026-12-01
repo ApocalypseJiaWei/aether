@@ -60,6 +60,11 @@ type Conn struct {
 	// lost reply can never block a call forever.
 	cmdTimeout time.Duration
 
+	// fsVersion is the FreeSWITCH version string reported by the switch at
+	// connect time ("FreeSWITCH Version 1.11.1-release+git~..."), captured so
+	// operators can confirm the compatibility matrix at runtime.
+	fsVersion atomic.Value // string
+
 	// Lifecycle
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -232,6 +237,10 @@ func Dial(ctx context.Context, cfg ConnConfig) (*Conn, error) {
 		t.SendCommand(tctx, eventSubscription(cfg.Events))
 	}
 
+	// Best-effort FreeSWITCH version capture (used by stats and the
+	// compatibility checker). Failure never prevents the connection.
+	c.detectFSVersion(tctx)
+
 	// Start event router
 	c.wg.Add(1)
 	go c.eventLoop()
@@ -353,11 +362,67 @@ func (c *Conn) Stats() ConnStats {
 		ResubscribeFailures: c.resubscribeFailures.Load(),
 		CachedEvents:        int64(c.CachedEvents()),
 		EventsReceived:      c.eventsRecv.Load(),
+		FSVersion:           c.FSVersion(),
 	}
 }
 
 // Transport returns the underlying transport (for advanced use).
 func (c *Conn) Transport() transport.Transport { return c.tr }
+
+// detectFSVersion queries "api version" and stores the raw version string.
+func (c *Conn) detectFSVersion(ctx context.Context) {
+	vctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	resp, err := c.sendCommand(vctx, "api version")
+	if err != nil || resp == nil {
+		return
+	}
+	if v := parseFSVersion(resp.Body); v != "" {
+		c.fsVersion.Store(v)
+	}
+}
+
+// FSVersion returns the FreeSWITCH version reported at connect time, e.g.
+// "1.11.1-release+git~20260526T204126Z~c2c59645f6~64bit". Empty when unknown.
+func (c *Conn) FSVersion() string {
+	if v, ok := c.fsVersion.Load().(string); ok {
+		return v
+	}
+	return ""
+}
+
+// FSVersionShort returns the leading numeric version ("1.11.1") or "".
+func (c *Conn) FSVersionShort() string {
+	return shortFSVersion(c.FSVersion())
+}
+
+// parseFSVersion extracts the version token from an "api version" reply.
+func parseFSVersion(body string) string {
+	body = strings.TrimSpace(body)
+	const prefix = "FreeSWITCH Version "
+	if i := strings.Index(body, prefix); i >= 0 {
+		rest := strings.TrimSpace(body[i+len(prefix):])
+		if f := strings.Fields(rest); len(f) > 0 {
+			return f[0]
+		}
+	}
+	return ""
+}
+
+// shortFSVersion keeps only the leading x.y.z of a version token.
+func shortFSVersion(v string) string {
+	if v == "" {
+		return ""
+	}
+	for i := 0; i < len(v); i++ {
+		ch := v[i]
+		if ch >= '0' && ch <= '9' || ch == '.' {
+			continue
+		}
+		return v[:i]
+	}
+	return v
+}
 
 // Alive reports whether the underlying connection is currently usable.
 //
@@ -387,6 +452,8 @@ type ConnStats struct {
 	// CachedEvents is the current size of the race cache (bounded, see
 	// EventCacheSize/EventCacheTTL).
 	CachedEvents int64
+	// FSVersion is the FreeSWITCH version reported at connect time.
+	FSVersion string
 	// EventsReceived counts every event this connection read from the wire.
 	// It scales with (connections × switch event rate), which is why high-CPS
 	// deployments should narrow PoolConfig.Events instead of using ALL.

@@ -97,6 +97,7 @@ docker run --rm --name aether-softphone-lab --network "container:$FS_CONTAINER" 
   -e AETHER_POOL_MAXCALLS="${AETHER_POOL_MAXCALLS:-}" \
   -e AETHER_EVENT_CONNS="${AETHER_EVENT_CONNS:-}" \
   -e FS_ADDR=127.0.0.1:8021 \
+  -e FS_PASSWORD="${FS_PASSWORD:-ClueCon}" \
   -v "$WORK":/work \
   --entrypoint /opt/aether/lab.sh \
   "$BARESIP_IMAGE" \

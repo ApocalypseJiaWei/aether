@@ -56,6 +56,11 @@ connection.
   `ConnStats`.
 - **Pluggable transport** — `transport.Transport` interface with a TCP/TLS
   implementation and a compatibility shim for legacy code.
+- **FreeSWITCH version awareness** — the version reported by the switch is
+  captured at connect time (`Conn.FSVersion()`, `PoolStats.FSVersion`) and a
+  self-check (`TestFSCompatibility`) probes every protocol behaviour the library
+  relies on, so compatibility is verifiable per deployment instead of a claim.
+  See [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md).
 - **Zero dependencies** beyond the Go standard library.
 
 ### Changed

@@ -291,9 +291,36 @@ Before a release, work through
 
 ## Compatibility
 
-- FreeSWITCH 1.10.x / 1.11.x (header casing differences handled transparently).
-- Go 1.23+; CI runs 1.23, 1.24 and 1.25.
-- Linux/macOS; no cgo.
+| | Verified | Notes |
+|---|---|---|
+| **FreeSWITCH** | **1.11.1** | 24 live cases + compatibility self-check (9/9) + 200 CPS load |
+| FreeSWITCH 1.10.x | expected | not exercised in this release — run the checker below |
+| Go | 1.23 / 1.24 / 1.25 | CI matrix; `go.mod` requires 1.23 |
+| OS | Linux, macOS | no cgo |
+
+Full matrix, version-specific differences and the upgrade procedure:
+[docs/COMPATIBILITY.md](docs/COMPATIBILITY.md).
+
+Verify your switch in one command — the library captures the version at connect
+time (`Stats().FSVersion`) and probes the protocol behaviours it depends on:
+
+```bash
+FS_ADDR=10.0.0.11:8021 FS_PASSWORD=<pw> \
+  go test ./esl/ -run TestFSCompatibility -v
+```
+
+```
+FreeSWITCH 版本: 1.11.1-release+git~...   (短版本 1.11.1)
+api version              PASS
+api status               PASS
+api create_uuid          PASS
+bgapi Job-UUID           PASS
+event plain ALL          PASS
+event plain <list>       PASS
+show channels as json    PASS
+error reply (-ERR)       PASS
+event header casing      PASS   keys=Unique-Id
+```
 
 ## Roadmap
 
