@@ -75,6 +75,7 @@ type ClusterConfig struct {
     MaxAttempts    int           // 单次呼叫最多尝试的节点数，默认 2
     UnhealthyAfter int           // 连续多少次健康检查不 Ready 后摘除，默认 2
     HealthInterval time.Duration // 健康检查周期，默认 5s（0 = 只用 Pool 自愈信号，不做额外轮询）
+    RouteRules     []RouteRule   // 可选：号段 → 路由映射（业务不写路由的关键，见 §4.5）
     Logger         Logger        // 可选
 }
 
@@ -84,19 +85,26 @@ type CallOption func(*callOptions)
 func WithNode(name string) CallOption // 指定节点（不可用时直接失败，不切换）
 func WithKey(key string) CallOption   // HashKey 用；缺省时退化为 RoundRobin
 func WithZone(zone string) CallOption // v1.1 仅做日志与指标标注
-func WithRoute(name string) CallOption // 只选声明了该路由的节点（见 §4.5）
+func WithRoute(name string) CallOption // 逃生口：显式指定路由，覆盖 RouteRules（见 §4.5）
 
 func NewCluster(ctx context.Context, cfg ClusterConfig) (*Cluster, error)
 func (c *Cluster) NewCall(ctx context.Context, opts ...CallOption) (*Call, string, error) // (call, nodeName, err)
 func (c *Cluster) WaitReady(ctx context.Context) error
 func (c *Cluster) Ready() bool
 func (c *Cluster) Stats() ClusterStats
+func (c *Cluster) Originate(ctx context.Context, req OriginateRequest, opts ...CallOption) (*Call, string, error) // 业务主入口：自动解析路由 + 选节点 + 发起
 func (c *Cluster) Nodes() []string
 func (c *Cluster) Close() error          // 立即关闭
 func (c *Cluster) Shutdown(ctx context.Context) error // 优雅关停
 ```
 
 ```go
+// RouteRule 把号段映射到路由名。最长前缀优先。
+type RouteRule struct {
+    Prefix string // "138" / "0086" / "10086"
+    Route  string // 对应 Node.Routes 里的路由名
+}
+
 type ClusterStats struct {
     Ready           bool
     TotalNodes      int
@@ -156,23 +164,63 @@ esl.RouteLoopback("13800138000", "public") // loopback/13800138000/public
 
 `OriginateRequest.Destination` 接受这些字符串；构造器只做**拼接与转义**，不做路由判断。
 
+### 路由解析顺序（业务默认零路由代码）
+
+业务的目标写法是**完全不提路由**：
+
+```go
+call, node, err := cluster.Originate(ctx, esl.OriginateRequest{
+    Destination: "13800138000",   // 只有号码
+    App:         "park",
+})
+```
+
+路由由库按以下顺序解析，**业务代码里不出现任何路由名**：
+
+| 顺序 | 来源 | 用途 |
+|---|---|---|
+| 1 | `OriginateRequest.Route` / `WithRoute(name)` | **逃生口**：临时绕过规则，或规则表达不了的特例 |
+| 2 | `ClusterConfig.RouteRules` 的**最长前缀匹配** | 正常路径：号段 → 路由，纯配置 |
+| 3 | 无匹配 | 不限制路由，由 `Node.Routes` 为空的节点承接 |
+
+```go
+esl.NewCluster(ctx, esl.ClusterConfig{
+    Nodes: []esl.Node{
+        {Name: "fs-a", Addr: "10.0.0.11:8021", Password: pwd, Routes: []string{"trunk-a", "trunk-b"}},
+        {Name: "fs-b", Addr: "10.0.0.12:8021", Password: pwd, Routes: []string{"trunk-b"}},
+    },
+    Policy: esl.LeastActive,
+    RouteRules: []esl.RouteRule{   // 运维配置，不是业务代码
+        {Prefix: "138",  Route: "trunk-a"},
+        {Prefix: "139",  Route: "trunk-b"},
+        {Prefix: "0086", Route: "trunk-b"},
+    },
+})
+```
+
+这样分工变成：
+
+| 角色 | 写什么 |
+|---|---|
+| **业务代码** | 只写号码与业务参数，**不写路由** |
+| **运维配置** | `RouteRules`（号段 → 路由）+ `Node.Routes`（节点具备哪些路由） |
+| **交换机** | 中继本身、`bridge(a,b)` 顺序回退、复杂 dialplan |
+
 ### 路由能力与选路
 
 ```go
 esl.Node{Name: "fs-a", Addr: "...", Routes: []string{"trunk-a", "trunk-b"}}
 esl.Node{Name: "fs-b", Addr: "...", Routes: []string{"trunk-b"}}
-
-call, node, err := c.NewCall(ctx, esl.WithRoute("trunk-a"))
-// → 只会落在 fs-a；若 fs-a 不可用 → ErrRouteUnavailable，不会落到没有该中继的 fs-b
 ```
 
 规则：
 
-- `Node.Routes` 为空 = 该节点不限制路由（**已定稿选择 A**，兼容单机场景，避免强制填写；
-  代价是漏填时可能落到没有该中继的节点，靠启动校验 + 文档提醒兜底）。
-- 指定了 `WithRoute` 而没有可用节点具备该路由 → `ErrRouteUnavailable`，**不回退到"没有这条中继"的节点**
-  （否则呼叫会打到错误的运营商，比失败更糟）。
-- `WithRoute` 与 `WithNode` 同时给出时，两者都要满足。
+- `Node.Routes` 为空 = 该节点不限制路由（**已定稿方案 A**）——单机场景零配置。
+- 解析出路由后，只保留声明了该路由的节点；无可用节点 → `ErrRouteUnavailable`，
+  **不回退到"没有这条中继"的节点**（打错运营商比失败更糟）。
+- `RouteRules` 最长前缀优先：`138` 与 `1380` 同时存在时，`1380013xxxx` 命中 `1380`。
+- `OriginateRequest.Route` 与 `RouteRules` 同时存在时，前者优先且**不做回退**——
+  显式指定是"我确定要走这条"，失败就是失败。
 
 ### 中继级回退交给 FreeSWITCH
 
@@ -342,6 +390,9 @@ var ErrRouteUnavailable = errors.New("esl: no ready node has the requested route
 | 切换安全 | 模拟 `ErrUnavailable` → 换节点；模拟 `ErrCallUncertain` → **不换** |
 | MaxAttempts=1 | 不切换 |
 | 路由过滤 | `WithRoute` 只选中声明该路由的节点；无匹配 → `ErrRouteUnavailable` |
+| 号段解析 | `RouteRules` 最长前缀命中正确路由（`138` vs `1380`） |
+| 号段无匹配 | 落到 `Node.Routes` 为空的节点；无此类节点则 `ErrUnavailable` |
+| 显式路由优先 | `req.Route` 覆盖 `RouteRules`，且失败不回退 |
 | 路由 + 节点双条件 | 两者都满足才选中 |
 
 故障转移测试用**假 Pool**（接口注入）实现，不依赖网络。
@@ -390,6 +441,7 @@ var ErrRouteUnavailable = errors.New("esl: no ready node has the requested route
 | 7 | 路由健康是否做运行时探测 | **v1.1 不做**，只做声明式过滤 | 探测频率/误判窗口需真实流量验证，留 v1.2 |
 | 9 | `Node.Routes` 为空时的语义 | **A：不限制**（已定稿） | 兼容单机；漏填风险由启动校验 + WARN 兜底 |
 | 10 | 路由是否每次自动获取 | **否**，只用静态声明；启动时校验一次 | 热路径不得引入 FS 往返；实时状态归 FS |
+| 11 | 业务是否需要手写路由 | **否**：`RouteRules` 配置化 + `Cluster.Originate` 自动解析；`WithRoute` 仅作逃生口 | 业务只给号码，路由归运维配置与交换机 |
 | 8 | 中继级回退放库里还是 FS | **FS 的 `bridge(a,b)`** | 库层重发有双呼风险（同 §5） |
 
 ## 13. 兼容性影响
