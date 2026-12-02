@@ -52,6 +52,7 @@ type Node struct {
     Addr     string     // 必填，host:port
     Password string     // 必填
     Zone     string     // 可选，用于日志与未来的分组策略（v1.1 不做分组语义）
+    Routes   []string   // 该节点具备的拨号路由（网关/中继名，如 "trunk-a"）；空表示不限制
     Pool     PoolConfig // 该节点的池配置；Addr/Password 被上面的字段覆盖
 }
 
@@ -83,6 +84,7 @@ type CallOption func(*callOptions)
 func WithNode(name string) CallOption // 指定节点（不可用时直接失败，不切换）
 func WithKey(key string) CallOption   // HashKey 用；缺省时退化为 RoundRobin
 func WithZone(zone string) CallOption // v1.1 仅做日志与指标标注
+func WithRoute(name string) CallOption // 只选声明了该路由的节点（见 §4.5）
 
 func NewCluster(ctx context.Context, cfg ClusterConfig) (*Cluster, error)
 func (c *Cluster) NewCall(ctx context.Context, opts ...CallOption) (*Call, string, error) // (call, nodeName, err)
@@ -132,6 +134,89 @@ type ClusterStats struct {
 - `LeastActive` 的容量可能为 0（`Size=0` 非法配置，构造时报错），避免除零。
 - `HashKey` 的稳定性只保证"节点集合不变时"。这一点在 godoc 与文档中明确写出。
 
+## 4.5 拨号路由（Dial Routes）
+
+单机 FreeSWITCH 往往配了多条外呼路由（多个 SIP 网关 / 多个运营商中继 / 按租户或地域分流）。
+这里有三件不同的事，必须分开处理，否则会把库做成拨号计划引擎。
+
+| 层次 | 谁负责 | 库提供什么 |
+|---|---|---|
+| **路由决策**（这通走哪条中继） | 业务策略，或 FreeSWITCH dialplan | 不提供。库不做路由表 |
+| **路由表达**（把决策传给 FS） | 库 | 类型化构造器，避免业务手拼 `sofia/gateway/x/123` |
+| **路由能力**（哪台 FS 配了哪条中继） | 部署方声明 | `Node.Routes` + `WithRoute`，选路时过滤 |
+
+### 路由表达
+
+```go
+// 三种等价于手写 dial string 的构造器（都返回可直接放进 OriginateRequest 的字符串）
+esl.RouteGateway("trunk-a", "13800138000") // sofia/gateway/trunk-a/13800138000
+esl.RouteUser("1001")                      // user/1001
+esl.RouteLoopback("13800138000", "public") // loopback/13800138000/public
+```
+
+`OriginateRequest.Destination` 接受这些字符串；构造器只做**拼接与转义**，不做路由判断。
+
+### 路由能力与选路
+
+```go
+esl.Node{Name: "fs-a", Addr: "...", Routes: []string{"trunk-a", "trunk-b"}}
+esl.Node{Name: "fs-b", Addr: "...", Routes: []string{"trunk-b"}}
+
+call, node, err := c.NewCall(ctx, esl.WithRoute("trunk-a"))
+// → 只会落在 fs-a；若 fs-a 不可用 → ErrRouteUnavailable，不会落到没有该中继的 fs-b
+```
+
+规则：
+
+- `Node.Routes` 为空 = 该节点不限制路由（兼容单机场景，也避免强制填写）。
+- 指定了 `WithRoute` 而没有可用节点具备该路由 → `ErrRouteUnavailable`，**不回退到"没有这条中继"的节点**
+  （否则呼叫会打到错误的运营商，比失败更糟）。
+- `WithRoute` 与 `WithNode` 同时给出时，两者都要满足。
+
+### 中继级回退交给 FreeSWITCH
+
+**不要在 originate 层做"换个中继再拨一次"**——那和换节点重试一样有双呼风险。
+FreeSWITCH 的 `bridge` 支持按顺序回退，这件事应由交换机原子地完成：
+
+```
+&bridge(sofia/gateway/trunk-a/13800138000,sofia/gateway/trunk-b/13800138000)
+```
+
+真机验证（2026-12-02，FS 1.11.1 + baresip）：
+
+```
+originate {origination_uuid=r1}user/1001 \
+  &bridge(sofia/gateway/nonexistent-trunk/9999,user/1000)
+→ 第一条网关不存在（失败），第二条 user/1000 接通
+→ uuid_getvar r1 bridge_uuid = 8bcc0e24-60f8-45f3-9fc0-93422c343faf
+```
+
+分隔符语义（**记错就是事故**）：
+
+| 分隔符 | 含义 | 用途 |
+|---|---|---|
+| `,` | **顺序回退**：前一条失败才试下一条 | 中继故障切换（已实测） |
+| `\|` | 同时振铃：多条路一起拨，先应答者接通 | A/B 双呼（文档语义，未在本机实测） |
+
+所以中继故障切换的正确写法是 `App: "bridge"`, `AppArgs: "routeA,routeB"`，
+而不是由业务代码在 originate 失败后再发一次。
+
+### 复杂路由交给 dialplan
+
+若路由规则涉及主叫号码、时段、租户、费率等，不要在业务里拼：
+
+```go
+Destination: esl.RouteLoopback("13800138000", "public") // 让 FS dialplan 决策
+```
+
+库只负责"拨一个号码"，路由规则留在 FreeSWITCH 的 dialplan（或 xml_curl / mod_lua）。
+
+### 路由健康（v1.1 不做，v1.2 评估）
+
+`api sofia status gateway <name>` 可以查单条中继状态（不存在返回 `Invalid Gateway!`）。
+v1.1 只做**声明式过滤**，不做运行时探测——因为探测频率、误判窗口、与 FS 自身重试的叠加
+都需要真实流量验证，留到 v1.2 用生产数据决定。
+
 ## 5. 故障转移安全边界（本设计的核心）
 
 ### 状态机
@@ -162,6 +247,9 @@ NewCall
 // ErrCallUncertain 表示呼叫结果未知：命令已发出，但未收到确认。
 // 调用方不应直接重试 originate（可能造成双呼），应先核对 FreeSWITCH 侧状态。
 var ErrCallUncertain = errors.New("esl: originate outcome unknown (command may have reached FreeSWITCH)")
+
+// ErrRouteUnavailable 表示没有任何可用节点声明了请求的拨号路由。
+var ErrRouteUnavailable = errors.New("esl: no ready node has the requested route")
 ```
 
 ### 与"重试"的关系
@@ -222,6 +310,8 @@ var ErrCallUncertain = errors.New("esl: originate outcome unknown (command may h
 | WithNode 指定不可用节点 | 直接 `ErrUnavailable`，**不切换** |
 | 切换安全 | 模拟 `ErrUnavailable` → 换节点；模拟 `ErrCallUncertain` → **不换** |
 | MaxAttempts=1 | 不切换 |
+| 路由过滤 | `WithRoute` 只选中声明该路由的节点；无匹配 → `ErrRouteUnavailable` |
+| 路由 + 节点双条件 | 两者都满足才选中 |
 
 故障转移测试用**假 Pool**（接口注入）实现，不依赖网络。
 
@@ -239,6 +329,7 @@ var ErrCallUncertain = errors.New("esl: originate outcome unknown (command may h
 | 全部宕机 | `NewCall` 返回 `ErrUnavailable` |
 | **不双呼验证** | 切换场景下软电话响铃次数 = 呼叫次数（不出现两次振铃） |
 | 事件归属 | A 节点的 Call 收到的事件其 `Unique-ID` 属于 A |
+| **中继路由回退** | `bridge(坏网关,可用目的地)` 顺序回退成功，且软电话只响一次 |
 | 长稳 | 30 分钟混合负载，goroutine 无单调增长 |
 
 ## 11. 实现拆分
@@ -265,6 +356,8 @@ var ErrCallUncertain = errors.New("esl: originate outcome unknown (command may h
 | 4 | 节点权重 | **v1.1 不做** | `Priority` 顺序 + `LeastActive` 已覆盖主备与均衡；权重留 v1.2 |
 | 5 | `NewCall` 返回值是否带节点名 | **带** | 排障与计费都需要，且不破坏 `Call` 结构 |
 | 6 | 健康检查是否复用 Pool 心跳 | **复用**，仅做聚合轮询 | 避免两套探测互相干扰 |
+| 7 | 路由健康是否做运行时探测 | **v1.1 不做**，只做声明式过滤 | 探测频率/误判窗口需真实流量验证，留 v1.2 |
+| 8 | 中继级回退放库里还是 FS | **FS 的 `bridge(a,b)`** | 库层重发有双呼风险（同 §5） |
 
 ## 13. 兼容性影响
 
