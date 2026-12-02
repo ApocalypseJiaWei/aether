@@ -205,11 +205,27 @@ func TestLive_SIPSoftphoneHangsUp(t *testing.T) {
 	cancelAns()
 
 	time.Sleep(300 * time.Millisecond)
-	sipCtl(t, "1000", "/hangup") // 对方先挂
 
+	// 软电话上可能残留其它通话，/hangup 只挂"当前"那通；按 500ms 重试直到
+	// 我们这通被挂断，避免测试间状态互相干扰。
 	hangCtx, cancelHang := context.WithTimeout(ctx, 15*time.Second)
+	defer cancelHang()
+	hangupDone := make(chan struct{})
+	defer close(hangupDone)
+	go func() {
+		for {
+			select {
+			case <-hangupDone:
+				return
+			case <-hangCtx.Done():
+				return
+			case <-time.After(500 * time.Millisecond):
+				sipCtl(t, "1000", "/hangup") // 对方先挂
+			}
+		}
+	}()
+
 	ev, seen := collect(t, hangCtx, call, "CHANNEL_HANGUP_COMPLETE")
-	cancelHang()
 
 	info := &esl.HangupInfo{}
 	info.FromEvent(ev)
