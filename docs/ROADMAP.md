@@ -66,7 +66,7 @@ needed for migration scenarios and is not planned for v1.1.
 
 ## Later — Inbound (呼入) capability
 
-> 状态：**未实现**，评估于 2026-12-01。定向为后期方向，不阻塞 v1.0.0 / v1.1.0 上线。
+> 状态：**未实现**，评估于 2026-12-01 / 2026-12-02。定向为后期方向，不阻塞 v1.0.0 / v1.1.0。
 
 ### 现状（v1.0.0 实测边界）
 
@@ -77,39 +77,124 @@ needed for migration scenarios and is not planned for v1.1.
 | 发现通道的唯一手段 | ⚠️ 轮询 `show channels as json` | 真机验证：只能靠轮询找到外部通道 UUID；延迟 ≥1 次轮询间隔，且通道可能秒级结束导致漏接 |
 | ESL inbound server（dialplan `socket` 回连业务） | ❌ 完全没有 | 当前只实现 client，不做监听 |
 
-结论：**外呼完整，呼入只能"控制"不能"发现"**。来电弹屏、IVR 接管、坐席分配这类
-典型呼入场景在 v1.0.0 上做不了（只能上轮询 workaround，不建议生产）。
+结论：**外呼完整，呼入只能"控制"不能"发现"**。
 
-### 计划交付（按价值排序）
+### 两条技术路线（均已真机验证可行性）
 
-| # | 能力 | 说明 | 预估 |
+FreeSWITCH 只有两种方式把呼入交给外部业务：
+
+| | 谁发起连接 | 谁控制通话 | 连接数模型 |
 |---|---|---|---|
-| 1 | **事件旁路（tap）** | `Pool.OnChannel(handler)` 或 `Conn.Events()`：投递未绑定 Call 的 `CHANNEL_CREATE` 等事件；支持按 `call-direction` 过滤出 `inbound` | ~100 行 + 测试 |
-| 2 | **呼入通道对象** | `InboundCall`（UUID / ANI / DNIS / destination / context）+ `Answer`/`Bridge`/`Hangup`/`Playback`，复用现有 `Call` 的控制方法 | ~200 行 |
-| 3 | **ESL inbound server**（可选） | 监听 dialplan `socket` 应用回连，用于 IVR 接管；与现有 client 架构并列 | ~300 行 |
+| **A. 事件订阅 + UUID 控制** | 业务连 FS（现有 `Pool`） | `sendmsg <uuid>` | 多通共享少量连接 |
+| **B. ESL inbound server（`socket` 应用）** | **FS 连业务** | 同一连接上下命令 | **一通一连接** |
 
-### 设计要点与风险
+#### B 路线真机实测（2026-12-02）
 
-- **事件旁路的背压**：tap 消费者慢会拖慢事件循环（进而拖慢所有 Call 的路由）。
-  必须带缓冲 + 明确的丢弃策略（例如环形缓冲 1024，丢最旧并计数 `TapDropped`）。
-- **不要把 tap 做成第二消费者**：`eventLoop` 仍是唯一读取 `transport.Events()` 的地方，
-  tap 只是它在派发时额外投递一份，避免破坏现有的 UUID 路由与竞态缓存。
-- **来电去重**：B 腿事件也会带 `Caller-Unique-ID`，需要按 `Unique-ID` 去重，只上报主叫腿。
-- **权限**：呼入控制依赖 FreeSWITCH 侧 dialplan（`park` / `socket`），需要在文档里给出参考配置。
+```
+① 应用存在
+   socket,Connect to a socket,<ip>[:<port>],mod_event_socket
+② FreeSWITCH 主动连出
+   [INFO] EXECUTE [depth=0] null/service socket(127.0.0.1:19999)
+   [NOTICE] mod_event_socket.c:449 Trying host: 127.0.0.1:19999
+   监听器: FreeSWITCH connected: 127.0.0.1:47826
+③ 命令通道双向可用
+   >>> send: answer / hangup
+   <<< Content-Type: command/reply
+```
 
-### 验收标准
+两个已暴露的实现难点（B 方案的主要不确定性）：
 
-- 来电事件从 `CHANNEL_CREATE` 到业务回调 ≤ 100ms（真实软电话呼叫验证）。
-- tap 消费者阻塞 5s 时，其余呼叫的事件路由不受影响（`TapDropped > 0` 且主流程正常）。
-- 用 baresip 呼入发起真实通话 → 自动接起 → 挂断，全链路 0 人工干预。
+- 初始 `channel-data` 头块行为与文档描述不完全一致，需按真机抓包对齐协议状态机；
+- FS 连不上监听器时**等 10s 后 `Socket Error!`**，dialplan 必须有兜底，否则通话直接失败。
+
+### 会不会污染现有 API？（关键设计约束）
+
+**结论：不会——前提是"另立包"，而不是"往 Pool 上挂"。**
+
+外呼与呼入在语义上是两种东西：
+
+| | 外呼（`Pool`） | 呼入（socket app） |
+|---|---|---|
+| 连接方向 | 业务 → FS | FS → 业务 |
+| 连接与通话关系 | 一对多（多路复用） | **一对一** |
+| 生命周期 | 连接常驻，通话是子对象 | 连接随通话生灭 |
+| 失败语义 | `ErrPoolFull` / `ErrUnavailable` | 接受失败 / 会话超时 / 对端断开 |
+
+如果把监听器塞进 `Pool`，会污染这些地方：`PoolConfig` 多出一堆方向性配置、
+`PoolStats` 混入两种连接、`NewCall` 语义分叉（"发起"还是"等待来电"）、`Ready` 含义模糊。
+
+**推荐的结构：`inbound` 独立包 + 复用底层三件套。**
+
+```
+aether/
+├── esl/           外呼（Pool / Conn / Call）——现有 API 完全不动
+├── transport/     命令/回复与事件分帧（inbound 也能复用）
+└── inbound/       新增：Server / Session / InboundCall
+```
+
+复用点（现有代码只需做一次小重构）：
+
+| 复用对象 | 现状 | 需要的改动 |
+|---|---|---|
+| 命令/回复分帧、事件解析 | `transport.TCPTransport` | 抽一个 `session` 级读写器，供 inbound 复用 |
+| `Call` 的控制方法 | `call.conn.sendCommand` 等 5 处 + `subscribe` + `removeCall` | 把 `*Conn` 抽成 3 方法接口（`sendCommand` / `subscribe` / `removeCall`），`*inboundSession` 也实现它 |
+| 事件路由（UUID → Call） | `Conn.eventLoop` + `subscribers` | 抽成 `router` 类型，两边共用 |
+
+估算：接口抽取 ~150 行改动，`inbound` 包 ~300 行。
+
+### 需要再建一套池化 API 吗？
+
+**不需要，而且不应该。**
+
+`Pool` 存在的理由是**多路复用**：一条 ESL 连接上能承载几十通外呼，所以要用少量连接摊薄成本、做容量与健康管理。
+
+呼入的 `socket` 模式是 **FS 每通电话开一条连接**，没有可复用的连接池：
+
+- 池化在这里没有意义（连接与通话 1:1，用完即关）；
+- 真正需要的是**服务端能力**：accept 并发上限、每会话超时、优雅关停、TLS 可选。
+
+所以呼入的正确抽象是 `Server`（并发与生命周期管理），不是 `Pool`：
+
+```go
+srv, _ := inbound.NewServer(inbound.Config{
+    Addr:           ":8084",           // dialplan: socket 1.2.3.4:8084 async full
+    MaxSessions:    2000,              // 并发上限（背压：拒绝时 FS 侧通话失败）
+    SessionTimeout: 10 * time.Minute,  // 兜底：业务卡住不留悬停通话
+    TLS:            nil,
+})
+srv.OnCall(func(ctx context.Context, c *inbound.Call) {   // 每通来电一个回调
+    _ = c.Answer(ctx)
+    _ = c.Playback(ctx, "ivr/welcome.wav")
+    dtmf, _ := c.WaitForDTMF(ctx, 5*time.Second)
+    _ = c.Bridge(ctx, "sofia/gateway/queue/"+dtmf)
+})
+```
+
+容量上要有心理准备：**100 并发呼入 = 100 条 TCP 连接**（外呼 240 通只要 4 条），
+fd 数、ACL、端口规划都要按这个量级准备。
+
+### 三条路线对比与推荐
+
+| | A. 事件 tap | B. inbound server | C. 混合 |
+|---|---|---|---|
+| 能力 | 来电发现 + 接管（需 dialplan `park`） | 从接通瞬间全权控制，可做 IVR/按键 | 监控用 A、IVR 用 B |
+| 工作量 | ~100 行（不改架构） | ~300 行 + 接口抽取 ~150 行 | ~400 行 |
+| 风险 | 低（tap 需缓冲 + 丢弃计数） | 中高（协议对齐、业务卡住会悬停通话） | 中 |
+| 连接模型 | 复用现有 `Pool` | 独立 `Server` | 两套 |
+
+**推荐：先 A 后 B。** 来电弹屏、坐席分配、接起、转接这些诉求 A 就够了；
+只有需要「按键采集 / 语音导航 / 接通前放音」时才需要 B。
+
+### 验收标准（实现时按此验收）
+
+- A：来电事件从 `CHANNEL_CREATE` 到业务回调 ≤ 100ms；tap 消费者阻塞 5s 不影响其余呼叫路由（`TapDropped > 0` 且主流程正常）。
+- B：baresip 真实呼入 → 业务接起 → 放音 → 挂断，全链路 0 人工干预；业务进程卡死时 `SessionTimeout` 能释放通话。
 
 ### 与"外呼"的关系
 
 **外呼在 v1.0.0 已完整**（`Originate` 同步/异步、变量、主叫号、`bridge`、录音、DTMF，
-真机 24 用例 + 200 CPS 零失败），**不需要排期**。
-
-外呼侧剩下的都是**业务层能力**，不属于本库职责，若要做建议放在应用侧：
-预测式外呼的节奏控制（`pacing`）、失败重拨策略、主叫号码池轮换、呼叫结果分类。
+真机 24 用例 + 200 CPS 零失败），**不需要排期**。外呼侧剩余的都是业务层能力
+（pacing、重拨策略、主叫池），归应用侧。
 
 ## v1.2.0 — operational polish
 
