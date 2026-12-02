@@ -325,8 +325,9 @@ event header casing      PASS   keys=Unique-Id
 ## Roadmap
 
 Multi-node `esl.Cluster` (routing policies, node failover, cluster-wide health)
-is the next major item. See [docs/ROADMAP.md](docs/ROADMAP.md) for the design and
-its failover safety boundaries.
+is the next major item. Inbound call support (call discovery via an event tap +
+`InboundCall`) is scheduled after it — outbound is already complete in v1.0.0.
+See [docs/ROADMAP.md](docs/ROADMAP.md) for designs and safety boundaries.
 
 ## Contributing
 
