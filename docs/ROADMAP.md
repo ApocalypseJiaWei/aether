@@ -66,7 +66,8 @@ needed for migration scenarios and is not planned for v1.1.
 
 ## Later — Inbound (呼入) capability
 
-> 状态：**未实现**，评估于 2026-12-01 / 2026-12-02。定向为后期方向，不阻塞 v1.0.0 / v1.1.0。
+> 状态：**未实现**，评估于 2026-12-01 / 2026-12-02。
+> 定位：**由 aether 提供呼入服务端（不是业务自己写监听器）**，排在 v1.1 Cluster 之后。
 
 ### 现状（v1.0.0 实测边界）
 
@@ -153,42 +154,112 @@ aether/
 - 池化在这里没有意义（连接与通话 1:1，用完即关）；
 - 真正需要的是**服务端能力**：accept 并发上限、每会话超时、优雅关停、TLS 可选。
 
-所以呼入的正确抽象是 `Server`（并发与生命周期管理），不是 `Pool`：
+所以呼入的正确抽象是 `Server`（并发与生命周期管理），不是 `Pool`。
+
+### Inbound server（由 aether 提供，不是业务实现）
+
+> 定位：**协议、连接、会话、超时、限流、控制方法全部由库提供**；
+> 业务只写一个 handler，不碰 TCP、不碰 ESL 帧。
+
+### 业务侧的使用形态（最终目标）
 
 ```go
 srv, _ := inbound.NewServer(inbound.Config{
-    Addr:           ":8084",           // dialplan: socket 1.2.3.4:8084 async full
-    MaxSessions:    2000,              // 并发上限（背压：拒绝时 FS 侧通话失败）
-    SessionTimeout: 10 * time.Minute,  // 兜底：业务卡住不留悬停通话
-    TLS:            nil,
+    Addr:           ":8084",              // dialplan: <action application="socket" data="10.0.0.9:8084 async full"/>
+    MaxSessions:    2000,                 // 并发上限（背压：超限直接拒，FS 侧通话失败）
+    SessionTimeout: 10 * time.Minute,     // 兜底：业务卡死也不留悬停通话
+    AllowedCIDRs:   []string{"10.0.0.0/8"}, // 只允许 FS 网段连入
 })
-srv.OnCall(func(ctx context.Context, c *inbound.Call) {   // 每通来电一个回调
-    _ = c.Answer(ctx)
+
+srv.Handler = func(ctx context.Context, c *inbound.Call) {
+    _ = c.Answer(ctx)                          // 接起
     _ = c.Playback(ctx, "ivr/welcome.wav")
-    dtmf, _ := c.WaitForDTMF(ctx, 5*time.Second)
-    _ = c.Bridge(ctx, "sofia/gateway/queue/"+dtmf)
-})
+    digit, _ := c.ReadDigits(ctx, 1, 5*time.Second) // 收按键
+    _ = c.Bridge(ctx, "sofia/gateway/queue/"+digit)
+}
+
+_ = srv.Serve(ctx)   // 阻塞；Shutdown 支持优雅关停
 ```
 
-容量上要有心理准备：**100 并发呼入 = 100 条 TCP 连接**（外呼 240 通只要 4 条），
-fd 数、ACL、端口规划都要按这个量级准备。
+业务不实现监听、不解析帧、不管理连接——与 `Pool` 的"连接对业务不可见"是同一个设计原则。
 
-### 三条路线对比与推荐
+### 库内结构（与 `esl` 并列，不污染外呼 API）
 
-| | A. 事件 tap | B. inbound server | C. 混合 |
-|---|---|---|---|
-| 能力 | 来电发现 + 接管（需 dialplan `park`） | 从接通瞬间全权控制，可做 IVR/按键 | 监控用 A、IVR 用 B |
-| 工作量 | ~100 行（不改架构） | ~300 行 + 接口抽取 ~150 行 | ~400 行 |
-| 风险 | 低（tap 需缓冲 + 丢弃计数） | 中高（协议对齐、业务卡住会悬停通话） | 中 |
-| 连接模型 | 复用现有 `Pool` | 独立 `Server` | 两套 |
+```
+aether/
+├── esl/          外呼：Pool / Conn / Call —— 公开 API 不变
+├── transport/    分帧与解析原语（两边共用）
+├── internal/     共享控制层：sendmsg 构造、UUID 路由、超时策略
+└── inbound/      新增：Server / Session / Call
+```
 
-**推荐：先 A 后 B。** 来电弹屏、坐席分配、接起、转接这些诉求 A 就够了；
-只有需要「按键采集 / 语音导航 / 接通前放音」时才需要 B。
+复用与改动：
 
-### 验收标准（实现时按此验收）
+| 复用对象 | 处理方式 | 对外 API 影响 |
+|---|---|---|
+| `transport` 的 MIME 头解析、`RawResponse` | 直接复用 | 无 |
+| 命令/回复与事件分帧 | 抽到 `internal/` 共用 | 无 |
+| `Call` 的 Answer/Bridge/Playback/Record/Hangup | 抽成 `internal/` 的 `callControl` 函数，`esl.Call` 与 `inbound.Call` 都调用 | 无（仅内部重构） |
+| 事件路由（UUID → Call） | 抽成 `internal/router` | 无 |
 
-- A：来电事件从 `CHANNEL_CREATE` 到业务回调 ≤ 100ms；tap 消费者阻塞 5s 不影响其余呼叫路由（`TapDropped > 0` 且主流程正常）。
-- B：baresip 真实呼入 → 业务接起 → 放音 → 挂断，全链路 0 人工干预；业务进程卡死时 `SessionTimeout` 能释放通话。
+**关键点：`esl` 包的公开 API 一行不改**，接口抽取全在 `internal/` 里完成。
+
+### 协议实现清单（这是真正的活）
+
+| # | 内容 | 状态 |
+|---|---|---|
+| 1 | accept + 源地址校验（CIDR 白名单） | 待实现 |
+| 2 | **初始 `channel-data` 头块解析**（拿到 UUID/ANI/DNIS/全部通道变量） | ⚠️ **未完全对齐**，见下 |
+| 3 | 命令/回复循环（`cmd\n\n` → `Content-Type: command/reply`） | 已验证可下发并收到回复 |
+| 4 | 事件流（`event plain ...` 后同连接推事件） | 待实现 |
+| 5 | 生命周期：对端断开 / 本端挂断 / 超时 | 待实现 |
+| 6 | 并发上限、优雅关停、指标（会话数/拒绝数/时长） | 待实现 |
+| 7 | TLS（可选）、Logger | 待实现 |
+
+**最大的未知点**：第 2 项。2026-12-02 的真机实验里，FS 成功连出并能响应命令，
+但初始头块没有按文档预期立即出现（连接后 3s 内未读到数据，发送 `hangup` 后才收到
+`Content-Type: command/reply`）。实现第一步必须做一个**字节级抓包夹具**把这段协议钉死，
+再写 codec——不要凭文档猜。
+
+### 工作量重估
+
+| 阶段 | 内容 | 预估 |
+|---|---|---|
+| P0 | 抓包夹具 + 协议 codec（头块/命令/回复/事件） | 200~300 行 |
+| P1 | Server / Session / 生命周期 / 限流 / 超时 | 200~300 行 |
+| P2 | `inbound.Call` 控制方法 + `internal` 抽取重构 | 150~200 行 |
+| P3 | 真机测试（baresip 呼入 → 接起 → 按键 → 桥接 → 挂断） | 200~300 行 |
+| 合计 | | **约 750~1100 行**（含测试） |
+
+比我上一版估的 300 行高，原因：上一版只算了会话管理，没算协议 codec 与共享层重构。
+
+### 风险与对策
+
+| 风险 | 影响 | 对策 |
+|---|---|---|
+| 初始头块协议未对齐 | 可能返工 | 先做抓包夹具（P0），协议钉死再写服务端 |
+| FS 连不上监听器 → 10s 后 `Socket Error` | 整通电话失败 | dialplan 必须有 fallback（voicemail / 排队音）；服务端要做健康检查 |
+| 一通一连接 | 100 并发 = 100 fd | 容量按 fd 规划；`MaxSessions` 做背压 |
+| 业务 handler 阻塞 | 通话悬停、连接堆积 | 每会话独立 goroutine + `SessionTimeout` 强制挂断 |
+| 监听端口能控制通话 | 安全风险 | 默认只绑内网 + `AllowedCIDRs` + 不提供公网默认配置 |
+| 与现有 Pool 是两套连接 | 监控/容量割裂 | `inbound.Stats()` 独立上报，文档明确两套容量算法 |
+
+### 方案定位更新（相对上一版评估）
+
+上一版建议"先做事件 tap（A），有 IVR 需求再做 socket server（B）"。
+既然要求**由库提供呼入服务端**，排序变为：
+
+| | 变化 |
+|---|---|
+| **B（socket server）** | 从"后期可选"升为 **v1.1+ 的主交付**，由 aether 实现 |
+| A（事件 tap） | 降为**可选旁路**：只有"需要在不受控的呼入上做监控"或"dialplan 不能改"时才需要；socket server 落地后，业务侧的呼入需求它就能覆盖 |
+
+### 验收标准
+
+- baresip 真实呼入 → `srv.Handler` 收到 `Call`（含 UUID/ANI/DNIS）→ 接起 → 放音 → 收按键 → 桥接 → 挂断，全链路 0 人工干预。
+- 业务 handler 阻塞 30s 时，`SessionTimeout` 能释放该通话，且其余会话不受影响。
+- `MaxSessions` 打满时新会话被拒（有计数器），不拖垮进程。
+- 断开监听器后，dialplan fallback 生效（通话不挂死在 10s 超时）。
 
 ### 与"外呼"的关系
 
