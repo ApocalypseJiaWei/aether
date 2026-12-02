@@ -9,7 +9,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Planned
 
 - `esl.Cluster` for multi-node FreeSWITCH deployments (routing policies,
-  node failover, cluster-wide health). See [docs/ROADMAP.md](docs/ROADMAP.md).
+  node failover, cluster-wide health) — v1.1.0, target 2027-01-08.
+- Library-provided inbound server (`inbound.Server`, business only writes a
+  handler) — v1.2.0, target 2027-03-05.
+
+See [docs/ROADMAP.md](docs/ROADMAP.md) and [docs/RELEASE-PLAN.md](docs/RELEASE-PLAN.md).
+
+## [1.0.1] - 2026-12-02
+
+### Fixed
+
+- **`PoolStats.EventConns` / `ReadyEventConns` were always zero.** The fields
+  existed since the event-plane split but `Stats()` never assigned them, and
+  `ConnCount` / `ReadyConns` counted event-plane connections as well, which
+  contradicted their documented "command plane" meaning and produced misleading
+  monitoring. `Stats()` now reports the two planes separately, and `Ready`
+  requires the event plane too when the pool is split (otherwise calls would be
+  handed out that can never receive events). Reported as issue #2.
+
+### Added
+
+- `TestPoolStatsSplitsPlanes` regression test: verifies command-plane counts,
+  event-plane counts, and that `Ready` turns false when the event plane is down.
 
 ## [1.0.0] - 2026-12-01
 
@@ -107,5 +128,6 @@ connection.
   disconnects.
 - Engineering reports: [reports/](reports/).
 
-[Unreleased]: https://github.com/ApocalypseJiaWei/aether/compare/v1.0.0...HEAD
+[Unreleased]: https://github.com/ApocalypseJiaWei/aether/compare/v1.0.1...HEAD
+[1.0.1]: https://github.com/ApocalypseJiaWei/aether/releases/tag/v1.0.1
 [1.0.0]: https://github.com/ApocalypseJiaWei/aether/releases/tag/v1.0.0

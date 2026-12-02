@@ -11,6 +11,29 @@ You write call logic; Aether owns the connection.
 
 ---
 
+## 版本与 FreeSWITCH 适配表
+
+| Aether 版本 | FreeSWITCH 1.10.x | FreeSWITCH 1.11.x | FreeSWITCH ≥ 1.12 | Go |
+|---|---|---|---|---|
+| **v1.0.1**（最新） | 🟡 预期可用 | ✅ 已实测（1.11.1） | 🟠 未验证 | 1.23 – 1.25 |
+| v1.0.0 | 🟡 预期可用 | ✅ 已实测（1.11.1） | 🟠 未验证 | 1.23 – 1.25 |
+| v1.1.0（计划 2027-01-08） | 发布前回归 | 发布前回归 | 发布前回归 | 1.23 – 1.25 |
+| v1.2.0（计划 2027-03-05） | 发布前回归 | 发布前回归 | 发布前回归 | 1.23 – 1.25 |
+
+- ✅ **已实测**：真机跑了全部用例（当前 24 个功能用例 + 兼容性自检 9/9）。
+- 🟡 **预期可用**：协议无已知差异，但本版本未实测——请用下面的自检命令确认。
+- 🟠 **未验证**：可以跑自检，不要默认能生产。
+
+在你自己的交换机上复验（一条命令）：
+
+```bash
+FS_ADDR=10.0.0.11:8021 FS_PASSWORD=<pw> \
+  go test ./esl/ -run TestFSCompatibility -v
+```
+
+详细矩阵、版本差异处理与升级流程见 [docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)；
+版本节奏与上线时间节点见 [docs/RELEASE-PLAN.md](docs/RELEASE-PLAN.md)。
+
 ## Why Aether
 
 Most ESL clients give you one TCP connection and make *you* responsible for it:
@@ -291,15 +314,9 @@ Before a release, work through
 
 ## Compatibility
 
-| | Verified | Notes |
-|---|---|---|
-| **FreeSWITCH** | **1.11.1** | 24 live cases + compatibility self-check (9/9) + 200 CPS load |
-| FreeSWITCH 1.10.x | expected | not exercised in this release — run the checker below |
-| Go | 1.23 / 1.24 / 1.25 | CI matrix; `go.mod` requires 1.23 |
-| OS | Linux, macOS | no cgo |
-
-Full matrix, version-specific differences and the upgrade procedure:
-[docs/COMPATIBILITY.md](docs/COMPATIBILITY.md).
+版本与 FreeSWITCH 的适配关系见文首的[适配表](#版本与-freeswitch-适配表)。
+Go 1.23 / 1.24 / 1.25 由 CI 矩阵覆盖；Linux 与 macOS 已实测，Windows 未验证；无 cgo。
+版本差异处理与升级流程：[docs/COMPATIBILITY.md](docs/COMPATIBILITY.md)。
 
 Verify your switch in one command — the library captures the version at connect
 time (`Stats().FSVersion`) and probes the protocol behaviours it depends on:
@@ -324,10 +341,15 @@ event header casing      PASS   keys=Unique-Id
 
 ## Roadmap
 
-Multi-node `esl.Cluster` (routing policies, node failover, cluster-wide health)
-is the next major item. Inbound call support (call discovery via an event tap +
-`InboundCall`) is scheduled after it — outbound is already complete in v1.0.0.
-See [docs/ROADMAP.md](docs/ROADMAP.md) for designs and safety boundaries.
+| 版本 | 目标日期 | 内容 |
+|---|---|---|
+| v1.0.1 | 2026-12-02 | 修复 `PoolStats.EventConns/ReadyEventConns` 未赋值（issue #2） |
+| v1.1.0 | 2027-01-08 | `esl.Cluster`：多节点路由、故障转移、集群健康 |
+| v1.2.0 | 2027-03-05 | `inbound`：库自带呼入服务端（业务只写 handler） |
+| v1.2.x | 2027-03 | 运维增强：指标导出、状态对齐辅助 |
+
+设计、安全边界与验收标准见 [docs/ROADMAP.md](docs/ROADMAP.md)；
+排期与发布门禁见 [docs/RELEASE-PLAN.md](docs/RELEASE-PLAN.md)。
 
 ## Contributing
 
