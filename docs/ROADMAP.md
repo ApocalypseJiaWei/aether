@@ -10,59 +10,54 @@ watchdog, split event plane, observability, full softphone test lab.
 
 ## v1.1.0 — Multi-node clusters (`esl.Cluster`)
 
+> **设计已定稿**：[docs/design/cluster-v1.1.md](design/cluster-v1.1.md)。实现以该文档为准。
+
 **Motivation.** FreeSWITCH's `mod_sofia` clustering (shared ODBC, `distributed`,
 `sofia recover`) solves registration/call recovery, but each FreeSWITCH process
 is still an independent event-socket server. "Supporting a FreeSWITCH cluster"
 on the client side therefore means: manage N connections, route calls, and fail
 over between nodes.
 
-**Planned API.**
+**API（摘要，完整见设计文档）.**
 
 ```go
 c, err := esl.NewCluster(ctx, esl.ClusterConfig{
     Nodes: []esl.Node{
-        {Name: "fs-a", Addr: "10.0.0.11:8021", Password: pwd, Weight: 1},
-        {Name: "fs-b", Addr: "10.0.0.12:8021", Password: pwd, Weight: 1},
+        {Name: "fs-a", Addr: "10.0.0.11:8021", Password: pwd},
+        {Name: "fs-b", Addr: "10.0.0.12:8021", Password: pwd},
     },
-    Policy:   esl.LeastActive, // RoundRobin | LeastActive | HashKey | Priority
-    Failover: true,
+    Policy: esl.LeastActive,
 })
 
-call, node, err := c.NewCall(ctx, esl.CallOptions{Key: tenantID})
+call, node, err := c.NewCall(ctx, esl.WithKey(tenantID))
 ```
 
 **Routing policies.**
 
 | Policy | Use |
 |---|---|
-| `RoundRobin` | Stateless blending across nodes |
-| `LeastActive` | Default; pick the healthiest node by `CallsActive / Capacity` |
-| `HashKey` | Pin a tenant/agent to one node so its state stays local |
-| `Priority` | Active/passive HA; spill over only when the primary is down |
+| `RoundRobin` | 默认；可预测，便于排障 |
+| `LeastActive` | 按水位 `CallsActive / Capacity` 选最闲节点 |
+| `HashKey` | 把租户/坐席固定到同一节点（节点集合变化会重映射） |
+| `Priority` | 按声明顺序主备 |
 
-**Failover safety boundary.** Node failover is only allowed while the call has
-not been placed:
+**Failover safety boundary.**
 
-| Stage | Retry on another node? | Why |
-|---|---|---|
-| `NewCall` finds no healthy node | Yes | Nothing was attempted |
-| `create_uuid` fails | Yes | Idempotent pre-step, no call exists yet |
-| `bgapi originate` returns a connection error | Careful | The command may have been delivered |
-| `originate` returned a UUID | **Never** | Retrying would dial the destination twice |
+| Situation | Behaviour |
+|---|---|
+| NewCall 失败（池满/不可用） | 换下一个节点（命令未发出，安全） |
+| Originate 连接类错误（写失败/断链） | 判定命令未到达，换节点（安全） |
+| Originate 业务错误（`-ERR`/`-USAGE`） | 不切换，原样返回 |
+| **Originate 回应丢失（超时）** | **不重试**，返回 `ErrCallUncertain` 并计数——宁可失败也不双呼 |
+| 已拿到 UUID | 绑定该节点，**永不切换** |
+| `WithNode` 指定节点不可用 | 直接 `ErrUnavailable`，不切换 |
 
-This boundary will be enforced in the API and documented, because silent
-double-dialing is worse than a failed call.
+**观测.** `ClusterStats{Nodes, ReadyNodes, CallsActive, Capacity, Placements, Failovers, UncertainCalls}`；
+`UncertainCalls > 0` 应告警。
 
-**Cross-node calls.** The recommended topology is a SIP trunk between
-FreeSWITCH nodes: the A-leg always stays on the originating node, so its events
-never leave that node. Cross-node event takeover (`Call.Attach(uuid)`) is only
-needed for migration scenarios and is not planned for v1.1.
-
-**Also planned for v1.1.**
-
-- `Cluster.WaitReady(ctx)`, per-node stats, cluster-wide capacity.
-- Sharded event connections per node when a single event connection saturates
-  (roughly >500 CPS on one node).
+**测试.** 单测（策略为纯函数，表驱动 + 假 Pool）+ 双 FS 真机
+（分流均匀、水位、主备、节点宕机切换、恢复回切、全宕 `ErrUnavailable`、
+**不双呼验证**、事件归属、30 分钟长稳）。
 
 ## Later — Inbound (呼入) capability
 
