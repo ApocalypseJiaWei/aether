@@ -734,10 +734,30 @@ func (p *Pool) Stats() PoolStats {
 
 	var (
 		totalCreated, totalActive, totalCmds, totalReconn, totalResubFail, totalEvents int64
-		ready                                                                          int
+		ready, readyEvent, connCount                                                   int
+		cached                                                                         int64
+		fsVersion                                                                      string
 		lastErr                                                                        error
 	)
 	for _, s := range p.slots {
+		if s.eventPlane {
+			// 事件面连接不占呼叫容量，只统计就绪情况与事件量
+			if s.conn == nil {
+				continue
+			}
+			if s.conn.Alive() {
+				readyEvent++
+			}
+			st := s.conn.Stats()
+			totalEvents += st.EventsReceived
+			cached += int64(st.CachedEvents)
+			if fsVersion == "" {
+				fsVersion = st.FSVersion
+			}
+			continue
+		}
+
+		connCount++
 		if s.conn == nil {
 			if s.lastErr != nil {
 				lastErr = s.lastErr
@@ -751,36 +771,34 @@ func (p *Pool) Stats() PoolStats {
 		totalReconn += st.Reconnects
 		totalResubFail += st.ResubscribeFailures
 		totalEvents += st.EventsReceived
+		cached += int64(st.CachedEvents)
+		if fsVersion == "" {
+			fsVersion = st.FSVersion
+		}
 		// 复用 Alive() 判断，避免把正在重连的连接算成就绪
 		if s.conn.Alive() {
 			ready++
 		}
 	}
 
-	var cached int64
-	var fsVersion string
-	for _, s := range p.slots {
-		if s.conn != nil {
-			cached += int64(s.conn.CachedEvents())
-			if fsVersion == "" {
-				fsVersion = s.conn.FSVersion()
-			}
-		}
-	}
+	// 拆分模式下，事件面不可用等于"能打电话但收不到事件"，不能算 Ready
+	planeReady := ready > 0 && (p.config.EventSize == 0 || readyEvent > 0)
 
 	ps := PoolStats{
-		ConnCount:            len(p.slots),
-		CachedEvents:         cached,
-		FSVersion:            fsVersion,
-		EventsReceived:       totalEvents,
-		WatchdogReplacements: p.replacements.Load(),
+		ConnCount:            connCount,
 		ReadyConns:           ready,
-		Ready:                ready > 0,
+		EventConns:           p.config.EventSize,
+		ReadyEventConns:      readyEvent,
+		Ready:                planeReady,
+		FSVersion:            fsVersion,
 		CallsCreated:         totalCreated,
 		CallsActive:          totalActive,
 		CmdsSent:             totalCmds,
 		Reconnects:           totalReconn,
 		ResubscribeFailures:  totalResubFail,
+		WatchdogReplacements: p.replacements.Load(),
+		CachedEvents:         cached,
+		EventsReceived:       totalEvents,
 		MaxCalls:             p.config.Size * p.config.MaxCallsPerConn,
 	}
 	if lastErr != nil {

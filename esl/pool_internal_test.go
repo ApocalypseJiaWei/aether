@@ -177,3 +177,48 @@ func TestPoolWatchdogKeepsHealthyAndIgnoresShortOutage(t *testing.T) {
 	}
 	t.Log("✅ 看门狗不误杀健康连接与短暂中断")
 }
+
+// TestPoolStatsSplitsPlanes 是 issue #2 的回归测试：
+// 拆分事件面后，ConnCount/ReadyConns 必须只算命令面，
+// EventConns/ReadyEventConns 必须反映事件面，且事件面不可用时 Ready=false。
+func TestPoolStatsSplitsPlanes(t *testing.T) {
+	cmd := NewConn(newAlwaysAlive())
+	ev := NewConn(newAlwaysAlive())
+	defer cmd.Close()
+	defer ev.Close()
+
+	p := &Pool{
+		config:  PoolConfig{Size: 1, EventSize: 1, MaxCallsPerConn: 10},
+		slots:   []*poolSlot{{conn: cmd}, {conn: ev, eventPlane: true}},
+		stateCh: make(chan struct{}, 1),
+		ctx:     context.Background(),
+	}
+
+	st := p.Stats()
+	if st.ConnCount != 1 {
+		t.Errorf("ConnCount = %d，期望 1（只算命令面）", st.ConnCount)
+	}
+	if st.ReadyConns != 1 {
+		t.Errorf("ReadyConns = %d，期望 1", st.ReadyConns)
+	}
+	if st.EventConns != 1 {
+		t.Errorf("EventConns = %d，期望 1", st.EventConns)
+	}
+	if st.ReadyEventConns != 1 {
+		t.Errorf("ReadyEventConns = %d，期望 1", st.ReadyEventConns)
+	}
+	if !st.Ready {
+		t.Error("两个平面都健康时 Ready 应为 true")
+	}
+
+	// 事件面掉线：命令面仍健康，但业务收不到事件 → Ready 必须为 false
+	p.slots[1].conn = nil
+	st = p.Stats()
+	if st.ReadyEventConns != 0 {
+		t.Errorf("ReadyEventConns = %d，期望 0", st.ReadyEventConns)
+	}
+	if st.Ready {
+		t.Error("事件面不可用时 Ready 必须为 false（否则会交付收不到事件的 Call）")
+	}
+	t.Log("✅ 双平面统计正确：事件面掉线时 Ready=false")
+}
