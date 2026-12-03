@@ -194,6 +194,13 @@ func TestLive_SIPSoftphoneHangsUp(t *testing.T) {
 	}
 	defer call.Close()
 
+	// 清场：软电话 1000 在前面的用例里可能还挂着通话，/hangup 只挂"当前"那通，
+	// 不先清干净的话本用例会挂错对象（全量跑时表现为等待超时）。
+	for i := 0; i < 2; i++ {
+		sipCtl(t, "1000", "/hangup")
+		time.Sleep(200 * time.Millisecond)
+	}
+
 	if err := call.Originate(ctx, esl.OriginateRequest{
 		Destination: sipAutoURI(),
 		CallerID:    "2000", App: "park", Timeout: 25, AsyncOriginate: true,
@@ -363,6 +370,13 @@ func TestLive_CallBridgeApp(t *testing.T) {
 	}
 	defer call.Close()
 
+	// 清场：软电话 1000 在前面的用例里可能还挂着通话，/hangup 只挂"当前"那通，
+	// 不先清干净的话本用例会挂错对象（全量跑时表现为等待超时）。
+	for i := 0; i < 2; i++ {
+		sipCtl(t, "1000", "/hangup")
+		time.Sleep(200 * time.Millisecond)
+	}
+
 	if err := call.Originate(ctx, esl.OriginateRequest{
 		Destination: sipAutoURI(),
 		CallerID:    "2000", App: "park", Timeout: 25, AsyncOriginate: true,
@@ -410,6 +424,13 @@ func TestLive_SIPRecording(t *testing.T) {
 	}
 	defer call.Close()
 
+	// 清场：软电话 1000 在前面的用例里可能还挂着通话，/hangup 只挂"当前"那通，
+	// 不先清干净的话本用例会挂错对象（全量跑时表现为等待超时）。
+	for i := 0; i < 2; i++ {
+		sipCtl(t, "1000", "/hangup")
+		time.Sleep(200 * time.Millisecond)
+	}
+
 	if err := call.Originate(ctx, esl.OriginateRequest{
 		Destination: sipAutoURI(),
 		CallerID:    "2000", App: "park", Timeout: 25, AsyncOriginate: true,
@@ -452,6 +473,13 @@ func TestLive_SIPDTMF(t *testing.T) {
 		t.Fatalf("NewCall: %v", err)
 	}
 	defer call.Close()
+
+	// 清场：软电话 1000 在前面的用例里可能还挂着通话，/hangup 只挂"当前"那通，
+	// 不先清干净的话本用例会挂错对象（全量跑时表现为等待超时）。
+	for i := 0; i < 2; i++ {
+		sipCtl(t, "1000", "/hangup")
+		time.Sleep(200 * time.Millisecond)
+	}
 
 	if err := call.Originate(ctx, esl.OriginateRequest{
 		Destination: sipAutoURI(),

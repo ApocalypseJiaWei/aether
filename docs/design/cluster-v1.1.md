@@ -453,7 +453,7 @@ var ErrRouteUnavailable = errors.New("esl: no ready node has the requested route
 | P1 | `policy.go`：四种策略 + `resolveRoute` 最长前缀 + `ErrRouteUnavailable` | ✅ 完成，`policy.go` 覆盖率 **100%** |
 | P2 | `cluster.go`：生命周期、健康检查、`Stats`、`RefreshRoutes` | ✅ 完成，`cluster.go` 覆盖率 96.6%（余 2 处防御分支） |
 | P3 | `failover.go`：状态机、`ErrCallUncertain`、`Cluster.Originate` | ✅ 完成，`failover.go` 覆盖率 **100%** |
-| P4 | 真机双节点测试（`scripts/cluster-test.sh`） | ⬜ 未开始 |
+| P4 | 真机双节点测试（`scripts/cluster-test.sh`） | ✅ 完成，6 个真机用例全绿 |
 | P5 | CHANGELOG / README 适配表 / Release Notes | ⬜ 未开始 |
 
 ### 合并审核标准（缺一不合并）
