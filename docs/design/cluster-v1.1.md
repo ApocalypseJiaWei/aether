@@ -451,7 +451,7 @@ var ErrRouteUnavailable = errors.New("esl: no ready node has the requested route
 | 阶段 | 内容 | 状态 |
 |---|---|---|
 | P1 | `policy.go`：四种策略 + `resolveRoute` 最长前缀 + `ErrRouteUnavailable` | ✅ 完成，`policy.go` 覆盖率 **100%** |
-| P2 | `cluster.go`：生命周期、健康检查、`Stats`、`RefreshRoutes` | ⬜ 未开始 |
+| P2 | `cluster.go`：生命周期、健康检查、`Stats`、`RefreshRoutes` | ✅ 完成，`cluster.go` 覆盖率 96.6%（余 2 处防御分支） |
 | P3 | `failover.go`：状态机、`ErrCallUncertain`、`Cluster.Originate` | ⬜ 未开始 |
 | P4 | 真机双节点测试（`scripts/cluster-test.sh`） | ⬜ 未开始 |
 | P5 | CHANGELOG / README 适配表 / Release Notes | ⬜ 未开始 |
@@ -472,7 +472,15 @@ var ErrRouteUnavailable = errors.New("esl: no ready node has the requested route
 | 8 | 文档同步 | CHANGELOG、README 适配表、Release Notes |
 | 9 | 设计偏离已回写本文 | 本文 diff 与代码一致 |
 
-## 14. 兼容性影响
+## 14. 实现期发现与修正（回写到设计）
+
+| # | 设计原文 | 实现发现 | 修正 |
+|---|---|---|---|
+| 1 | `HealthInterval=0` 表示关闭巡检 | 与"默认 5s"冲突（Go 零值不可区分） | 新增 `DisableHealthCheck bool`，`HealthInterval=0` 走默认值 |
+| 2 | 选路只需 `node.available` | 巡检间隔内节点可能已掉线，`available` 还是 true → 派单给死节点（单测抓到） | `pick` 同时要求 `Pool.Ready()`；`available` 只用于摘除日志与计数 |
+| 3 | 重试失败返回最后一次错误 | 最后一次失败是"没有候选"（笼统），会盖掉第一次的真实错误 | 保留第一次真实错误返回（`ErrPoolFull` 等），无候选时才用 `ErrUnavailable` |
+
+## 15. 兼容性影响
 
 - `esl` 现有 API **零变更**；`Pool` 仍可单独使用。
 - 新增文件不改变 `go.mod` 依赖（无新第三方库）。
