@@ -35,7 +35,32 @@ func main() {
 		os.Exit(1)
 	}
 	defer conn.Close()
-	fmt.Printf("=== CONNECTED from %s\n", conn.RemoteAddr())
+	fmt.Printf("=== CONNECTED #1 from %s\n", conn.RemoteAddr())
+
+	// 同时接受后续连接：只 accept 一条时，若 FreeSWITCH 开了多条连接，
+	// 真正承载 socket 应用的那条可能一直留在 backlog 里（排查踩过）。
+	go func() {
+		for i := 2; ; i++ {
+			extra, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			fmt.Printf("=== CONNECTED #%d from %s（额外连接，独立读取）\n", i, extra.RemoteAddr())
+			go func(c net.Conn, id int) {
+				defer c.Close()
+				b := make([]byte, 8192)
+				for {
+					n, err := c.Read(b)
+					if n > 0 {
+						fmt.Printf("=== [conn#%d] RECV %d bytes\n--- quoted ---\n%s\n", id, n, strconv.Quote(string(b[:n])))
+					}
+					if err != nil {
+						return
+					}
+				}
+			}(extra, i)
+		}
+	}()
 
 	if *raw != "" {
 		go func() {
