@@ -63,7 +63,12 @@ call, node, err := c.NewCall(ctx, esl.WithKey(tenantID))
 
 ## Later — Inbound (呼入) capability
 
-> 状态：**未实现**，评估于 2026-12-01 / 2026-12-02。
+> 状态：**P0 进行中，遇到阻塞发现**（见 [P0 抓包报告](../reports/inbound-p0-capture-2026-12-03.md)）。
+> 实测：FS 的 `socket` 应用会连上监听器，但 20~25 秒内**不推送 channel-data**，
+> 仅在通道销毁时发 `text/disconnect-notice`。这与本节的设计假设冲突，
+> 必须先复验才能进入 P1。
+>
+> 评估于 2026-12-01 / 2026-12-02。
 > 定位：**由 aether 提供呼入服务端（不是业务自己写监听器）**，排在 v1.1 Cluster 之后。
 
 ### 现状（v1.0.0 实测边界）
