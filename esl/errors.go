@@ -16,6 +16,11 @@ var (
 	// keeps reconnecting in the background.
 	ErrUnavailable = errors.New("esl: FreeSWITCH unavailable (no healthy connection)")
 
+	// ErrRouteUnavailable is returned when no ready node declares the route a
+	// call requires. It never falls back to a node without that route: sending
+	// a call out through the wrong trunk is worse than failing.
+	ErrRouteUnavailable = errors.New("esl: no ready node has the requested route")
+
 	// ErrCallClosed is returned when operating on a closed Call.
 	ErrCallClosed = errors.New("esl: call closed")
 

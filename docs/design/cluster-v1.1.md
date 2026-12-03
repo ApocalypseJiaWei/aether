@@ -444,7 +444,35 @@ var ErrRouteUnavailable = errors.New("esl: no ready node has the requested route
 | 11 | 业务是否需要手写路由 | **否**：`RouteRules` 配置化 + `Cluster.Originate` 自动解析；`WithRoute` 仅作逃生口 | 业务只给号码，路由归运维配置与交换机 |
 | 8 | 中继级回退放库里还是 FS | **FS 的 `bridge(a,b)`** | 库层重发有双呼风险（同 §5） |
 
-## 13. 兼容性影响
+## 13. 实现进度与合并审核标准
+
+### 进度
+
+| 阶段 | 内容 | 状态 |
+|---|---|---|
+| P1 | `policy.go`：四种策略 + `resolveRoute` 最长前缀 + `ErrRouteUnavailable` | ✅ 完成，`policy.go` 覆盖率 **100%** |
+| P2 | `cluster.go`：生命周期、健康检查、`Stats`、`RefreshRoutes` | ⬜ 未开始 |
+| P3 | `failover.go`：状态机、`ErrCallUncertain`、`Cluster.Originate` | ⬜ 未开始 |
+| P4 | 真机双节点测试（`scripts/cluster-test.sh`） | ⬜ 未开始 |
+| P5 | CHANGELOG / README 适配表 / Release Notes | ⬜ 未开始 |
+
+### 合并审核标准（缺一不合并）
+
+代码只在 `feat/v1.1-cluster` 分支上开发，**main 不动**。合并前必须全部满足：
+
+| # | 标准 | 验证方式 |
+|---|---|---|
+| 1 | 全量单元测试通过 | `go test ./... -race -count=1` |
+| 2 | `policy.go` / `failover.go` 覆盖率 100% | `go tool cover -func` |
+| 3 | 静态检查干净 | `gofmt -l .`、`go vet ./...` |
+| 4 | 导出 API 有 godoc，行为与本文一致 | 人工对照本文 §3/§4/§5 |
+| 5 | 故障转移安全边界有测试证明 | `ErrCallUncertain` 用例 + 双 FS「不双呼」用例 |
+| 6 | 真机双节点 9 个用例全绿 | `scripts/cluster-test.sh` |
+| 7 | 现有 25 个 v1.0.x 用例不回归 | `scripts/sip-test.sh` |
+| 8 | 文档同步 | CHANGELOG、README 适配表、Release Notes |
+| 9 | 设计偏离已回写本文 | 本文 diff 与代码一致 |
+
+## 14. 兼容性影响
 
 - `esl` 现有 API **零变更**；`Pool` 仍可单独使用。
 - 新增文件不改变 `go.mod` 依赖（无新第三方库）。
