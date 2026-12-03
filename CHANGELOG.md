@@ -8,8 +8,62 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Planned
 
-- Library-provided inbound server (`inbound.Server`, business only writes a
-  handler) — v1.2.0, target 2027-03-05.
+- Prometheus/OpenTelemetry exporter and state reconciliation helpers (v1.3.0).
+
+## [1.2.0] - 2026-12-03
+
+### Added
+
+- **`inbound` package — the library now answers inbound calls.** FreeSWITCH's
+  dialplan `socket` application dials *out* to a server the application runs, so
+  each call gets its own connection already bound to one channel: no password,
+  no UUID lookup, no polling. The application only writes a handler.
+
+  ```go
+  srv, _ := inbound.NewServer(inbound.Config{
+      Addr: ":8084",
+      MaxSessions:    2000,
+      SessionTimeout: 10 * time.Minute,
+      Handler: func(ctx context.Context, c *inbound.Call) {
+          _ = c.Answer(ctx)
+          _ = c.Playback(ctx, "ivr/welcome.wav")
+          _ = c.Bridge(ctx, "sofia/gateway/queue/100")
+      },
+  })
+  _ = srv.Serve(ctx)
+  ```
+
+  - `Call` exposes UUID, caller/callee numbers, context, channel name and every
+    channel variable from the first frame; `Answer`/`Playback`/`Bridge`/
+    `Hangup`/`Record`/`Execute`/`GetVar` drive it.
+  - `Subscribe` streams the channel's events (`CHANNEL_ANSWER`, `DTMF`,
+    `CHANNEL_HANGUP_COMPLETE`, ...). The event channel is advisory: a handler
+    that stops reading drops the oldest event and the count is reported, never
+    blocking the reader.
+  - `MaxSessions`背压: connections beyond the cap are accepted and closed
+    immediately so FreeSWITCH fails the call instead of the process growing.
+  - `SessionTimeout` releases a call whose handler is stuck.
+  - Works with the dialplan form `<action application="socket"
+    data="10.0.0.9:8084 async full"/>`; the `async`/`full` flags are reported
+    back in the first frame.
+
+### Fixed
+
+- Inbound event frames put their headers in the body (`text/event-plain` is a
+  percent-encoded header list, `text/event-json` is JSON). The codec now merges
+  them, so `Event-Name` and friends are populated.
+- `Call.Hangup` no longer closes the socket immediately, so trailing events
+  (`CHANNEL_HANGUP_COMPLETE`) are delivered; the socket is closed by FreeSWITCH
+  or by `SessionTimeout`.
+
+### Testing
+
+- 21 new unit tests, including a real captured `connect` reply (9 KB, 189
+  channel variables) used as the codec fixture.
+- `scripts/inbound-live.sh` — end-to-end: dialplan → server → answer → DTMF →
+  hangup → trailing event, 8 assertions.
+- `scripts/inbound-load.sh` — 50 concurrent calls: zero lost, zero dropped
+  events, goroutines return to baseline; backpressure verified with a cap of 5.
 
 ## [1.1.0] - 2026-12-03
 
@@ -160,7 +214,8 @@ connection.
   disconnects.
 - Engineering reports: [reports/](reports/).
 
-[Unreleased]: https://github.com/ApocalypseJiaWei/aether/compare/v1.1.0...HEAD
+[Unreleased]: https://github.com/ApocalypseJiaWei/aether/compare/v1.2.0...HEAD
+[1.2.0]: https://github.com/ApocalypseJiaWei/aether/releases/tag/v1.2.0
 [1.1.0]: https://github.com/ApocalypseJiaWei/aether/releases/tag/v1.1.0
 [1.0.1]: https://github.com/ApocalypseJiaWei/aether/releases/tag/v1.0.1
 [1.0.0]: https://github.com/ApocalypseJiaWei/aether/releases/tag/v1.0.0

@@ -17,7 +17,8 @@ You write call logic; Aether owns the connection.
 
 | Aether 版本 | FreeSWITCH 版本 | Go | 已验证范围 |
 |---|---|---|---|
-| **v1.1.0**（最新） | **1.11.1** | 1.23 – 1.25 | 双节点 Cluster 6 例（含不双呼）+ v1.0.x 单池 25 例回归 + 兼容性自检 9/9 |
+| **v1.2.0**（最新） | **1.11.1** | 1.23 – 1.25 | Inbound 真机 8 项 + 50 并发压测 + 双节点 Cluster 6 例 + v1.0.x 25 例回归 + 兼容性自检 9/9 |
+| v1.1.0 | **1.11.1** | 1.23 – 1.25 | 双节点 Cluster 6 例（含不双呼）+ v1.0.x 单池 25 例回归 + 兼容性自检 9/9 |
 | v1.0.1 | **1.11.1** | 1.23 – 1.25 | 25 个真机用例（含通话/桥接/录音/DTMF/拒接/断链恢复）+ 兼容性自检 9/9 |
 | v1.0.0 | 1.11.1 | 1.23 – 1.25 | 24 个真机用例 + 兼容性自检 9/9 |
 
@@ -172,6 +173,48 @@ Node switches only happen when the previous attempt provably did not reach
 FreeSWITCH. If an originate's reply is lost, the call is *unknown*: the call
 returns `ErrCallUncertain` and is never retried, because a retry could dial the
 customer twice.
+
+## Inbound calls
+
+The dialplan `socket` application makes FreeSWITCH dial **out** to your process,
+one connection per call, already bound to the channel. You write a handler and
+never touch UUIDs or polling.
+
+```go
+srv, _ := inbound.NewServer(inbound.Config{
+    Addr:           ":8084",
+    MaxSessions:    2000,
+    SessionTimeout: 10 * time.Minute,
+    Handler: func(ctx context.Context, c *inbound.Call) {
+        log.Printf("inbound from=%s to=%s ctx=%s", c.CallerID(), c.Destination(), c.Context())
+
+        _ = c.Subscribe(ctx)          // stream this channel's events
+        _ = c.Answer(ctx)
+        _ = c.Playback(ctx, "ivr/welcome.wav")
+        _ = c.Bridge(ctx, "sofia/gateway/queue/100")
+    },
+})
+_ = srv.Serve(ctx)
+```
+
+```xml
+<!-- dialplan/default/00_inbound.xml -->
+<extension name="inbound_ivr">
+  <condition field="destination_number" expression="^4000$">
+    <action application="socket" data="10.0.0.9:8084 async full"/>
+  </condition>
+</extension>
+```
+
+Notes from the lab that matter in production:
+
+- Use the **dialplan** form. The `&socket(...)` originate syntax silently drops
+  the `async`/`full` flags (the first frame then reports
+  `Socket-Mode: static` / `Control: single-channel`).
+- `Hangup` does not close the socket, so `CHANNEL_HANGUP_COMPLETE` still
+  arrives; FreeSWITCH closes when it is done.
+- `MaxSessions` is背压: excess connections are closed so FreeSWITCH fails the
+  call rather than the process growing without bound.
 
 ## Concepts
 
