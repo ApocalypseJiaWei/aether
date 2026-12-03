@@ -1,8 +1,10 @@
 # Inbound P0 协议抓包报告（v1.2.0）
 
 > 日期：2026-12-03　环境：FreeSWITCH 1.11.1（容器）+ 抓包器（共享其网络命名空间）
-> 结论：**B 路线（socket server）在该 FreeSWITCH 构建上不成立**——两轮实验（含真实 SIP 通话）
-> 均未收到任何 channel-data。建议 v1.2 退回 A 路线（事件 tap + `BindUUID`）。
+> **结论（已修正）：B 路线可行，协议已钉死。**
+> 前两轮实验的"不推送"是因为我们**漏了第一条命令 `connect`**：outbound socket 是
+> **服务端先说话**，且第一条必须是 `connect`，FreeSWITCH 才会回 `CHANNEL_DATA`。
+> 依据：[FreeSWITCH 官方手册第 47 章 Outbound Event Socket](https://developer.signalwire.com/freeswitch/programming/esl-outbound/)。
 
 ## 一、抓包工具
 
@@ -89,6 +91,53 @@ See you at ClueCon! http://www.cluecon.com/
 `text/disconnect-notice`。服务器侧无论发什么（`\n`、`\n\n`、`api status`、`answer`、
 `+OK`、`auth ClueCon`）都得不到回应。
 
+## 四之三、第三轮：查阅官方文档后补上 `connect`，协议当场拿到
+
+官方手册（第 47 章）明确写：
+
+> Your first command is `connect`. In response, FreeSWITCH builds a `CHANNEL_DATA`
+> event populated with the channel's caller profile and all its variables, and
+> serializes it back to you.
+
+实测（`-probe connect`，真实软电话 1010）：
+
+```
+=== SEND "connect"
+=== RECV 8192 bytes + 941 bytes（帧共 9133 字节）
+Event-Name: CHANNEL_DATA
+...
+Channel-Unique-ID: 8780a6b6-7b1a-4a53-8a99-73ef61b82997
+Caller-Unique-ID: 8780a6b6-7b1a-4a53-8a99-73ef61b82997
+Channel-Destination-Number: 1010-0xaaaadc39e5e0
+Channel-Caller-ID-Number: 1010-0xaaaadc39e5e0
+Channel-Context: default
+Channel-Name: sofia/internal/1010-...%40192.168.215.2%3A5090
+Channel-State: CS_EXECUTE / Channel-Call-State: ACTIVE / Answer-State: answered
+...
+Content-Type: command/reply
+Reply-Text: %2BOK%0A
+Socket-Mode: static
+Control: single-channel
+```
+
+### 协议要点（P1 实现依据）
+
+1. **服务端先说话**，第一条命令必须是 `connect`（不带参数）；
+2. 回复是**一个帧**：`Key: Value` 逐行，值做 URL 编码（`%3A`=冒号、`%2B`=`+`），
+   以 `Content-Type: command/reply` 开头的那一小段结尾 + 空行；
+3. 帧里直接给出 `Channel-Unique-ID` / `Caller-Unique-ID`（= 通道 UUID）、
+   主被叫号码、context、通道名、状态与全部 `variable_*`；
+4. `Socket-Mode` / `Control` 回报拨号串里的 `async` / `full` 标志；
+5. 后续控制：`myevents`（订阅本通道事件）、`sendmsg`（`call-command: execute` +
+   `execute-app-name` / `execute-app-arg`）、`getvar`、`linger` / `nolinger`。
+
+### 一个待确认的细节
+
+本轮用 `originate user/1010 &socket(127.0.0.1:8084 async full)` 调用，
+但回复里是 `Socket-Mode: static` + `Control: single-channel`——说明 `async/full`
+标志在 `&socket(...)` 这种 originate 写法里被丢了。真实部署应走 dialplan
+`<action application="socket" data="host:port async full"/>`，P1 需要分别验证两种调用方式。
+
 ## 五、下一步（P0 未完成的明确动作）
 
 1. 用**真实注册软电话**作 A 腿（`SIP_SERVER` 必须用容器 IP，不是 127.0.0.1），
@@ -96,15 +145,12 @@ See you at ClueCon! http://www.cluecon.com/
 2. 抓 `socket(... )` 在**未接听**通道上的行为（`&park` 前挂 socket）；
 3. 对照该版本 `mod_event_socket.c` 的 `socket_app_function` 实际实现
    （镜像内若无源码，用 `fs_cli -x "help socket"` + 官方源码 tag 比对）；
-4. ~~若确认真机不推送 channel-data，则 B 路线不可行~~ → **已确认不可行**（本轮实验）。
-   v1.2 应退回 A 路线（事件 tap + `BindUUID`），设计文档 §Inbound 需重写。
+4. ~~若确认真机不推送 channel-data，则 B 路线不可行~~ → **已推翻**：B 路线可行（见四之三）。
+   原判断错误源于漏发 `connect`，已修正。
 
-## 六、当前状态与建议
+## 六、当前状态与结论
 
-- 抓包工具已落地并可用（`scripts/inbound-capture/`），**已成为 v1.2 的资产**：
-  换 FreeSWITCH 版本/配置时可一键复验；
-- P0 判据「把 channel-data 头块格式钉死」**判定为不可达成**（该构建）；
-- **不进入 P1（Server 实现）**；
-- **建议**：v1.2 改为 A 路线（事件 tap + `InboundCall`），约 300 行、复用现有 Pool、
-  真机约 1 天可验完；同时把「socket server」标记为"依赖特定 FS 构建行为，待验证"，
-  不再作为 v1.2 的交付内容。
+- P0 判据「把 channel-data 头块格式钉死」：**达成**（协议见四之三，含官方文档依据）；
+- 抓包工具 `scripts/inbound-capture/` 保留为 v1.2 资产，换 FS 版本可一键复验；
+- **结论：v1.2 采用 FS 的 socket-app 协议（B 路线）**，P1 可直接开工；
+- 遗留待确认：`async`/`full` 标志在 dialplan 写法下是否生效（P1 第一步验）。
