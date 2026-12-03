@@ -63,10 +63,10 @@ call, node, err := c.NewCall(ctx, esl.WithKey(tenantID))
 
 ## Later — Inbound (呼入) capability
 
-> 状态：**P0 进行中，遇到阻塞发现**（见 [P0 抓包报告](../reports/inbound-p0-capture-2026-12-03.md)）。
-> 实测：FS 的 `socket` 应用会连上监听器，但 20~25 秒内**不推送 channel-data**，
-> 仅在通道销毁时发 `text/disconnect-notice`。这与本节的设计假设冲突，
-> 必须先复验才能进入 P1。
+> 状态：**P0 完成、P1 完成**（协议见 [P0 报告](../reports/inbound-p0-capture-2026-12-03.md)）。
+> 关键点：outbound socket 是**服务端先说话**，第一条必须是 `connect`；
+> FS 回一个 `CHANNEL_DATA` 帧（含 UUID/主被叫/context/全部通道变量）。
+> P1 已实现 `inbound` 包并在真机验证：接起 + 挂断全链路通过。
 >
 > 评估于 2026-12-01 / 2026-12-02。
 > 定位：**由 aether 提供呼入服务端（不是业务自己写监听器）**，排在 v1.1 Cluster 之后。

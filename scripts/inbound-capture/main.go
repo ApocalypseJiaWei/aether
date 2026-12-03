@@ -20,6 +20,7 @@ func main() {
 	raw := flag.String("raw", "", "连接后原样发送的字节（不做换行补全，用于探测握手）")
 	probeDelay := flag.Duration("probe-delay", 1500*time.Millisecond, "发送命令前的等待")
 	duration := flag.Duration("duration", 8*time.Second, "单连接读取总时长")
+	out := flag.String("out", "", "把收到的原始字节追加写入该文件（用于生成测试 fixture）")
 	flag.Parse()
 
 	ln, err := net.Listen("tcp", *listen)
@@ -81,6 +82,17 @@ func main() {
 		}()
 	}
 
+	var outFile *os.File
+	if *out != "" {
+		f, err := os.OpenFile(*out, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+		if err != nil {
+			fmt.Println("open out:", err)
+			os.Exit(1)
+		}
+		outFile = f
+		defer outFile.Close()
+	}
+
 	_ = conn.SetReadDeadline(time.Now().Add(*duration))
 	buf := make([]byte, 8192)
 	total := 0
@@ -89,6 +101,9 @@ func main() {
 		if n > 0 {
 			total += n
 			chunk := buf[:n]
+			if outFile != nil {
+				_, _ = outFile.Write(chunk)
+			}
 			fmt.Printf("=== RECV %d bytes (total %d) at %s\n", n, total, time.Now().Format("15:04:05.000"))
 			fmt.Printf("--- quoted ---\n%s\n", strconv.Quote(string(chunk)))
 			fmt.Printf("--- hex (first 256) ---\n%s\n", hexDump(chunk, 256))
