@@ -141,6 +141,37 @@ func main() {
 }
 ```
 
+## Multi-node clusters
+
+`esl.Cluster` places calls across several FreeSWITCH nodes. Every node is an
+ordinary `Pool`, so connection transparency works per node unchanged.
+
+```go
+c, err := esl.NewCluster(ctx, esl.ClusterConfig{
+    Nodes: []esl.Node{
+        {Name: "fs-a", Addr: "10.0.0.11:8021", Password: pwd, Routes: []string{"trunk-a", "trunk-b"}},
+        {Name: "fs-b", Addr: "10.0.0.12:8021", Password: pwd, Routes: []string{"trunk-b"}},
+    },
+    Policy: esl.LeastActive,
+    // 号段 → 路由：运维配置，业务代码里不出现中继名
+    RouteRules: []esl.RouteRule{
+        {Prefix: "138", Route: "trunk-a"},
+        {Prefix: "139", Route: "trunk-b"},
+    },
+})
+
+// 业务只给号码：路由、节点、健康全部由库决定
+call, node, err := c.Originate(ctx, esl.OriginateRequest{
+    Destination: "13800138000",
+    App:         "park",
+})
+```
+
+Node switches only happen when the previous attempt provably did not reach
+FreeSWITCH. If an originate's reply is lost, the call is *unknown*: the call
+returns `ErrCallUncertain` and is never retried, because a retry could dial the
+customer twice.
+
 ## Concepts
 
 | Type | Meaning |

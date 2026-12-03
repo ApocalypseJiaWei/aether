@@ -10,7 +10,9 @@ watchdog, split event plane, observability, full softphone test lab.
 
 ## v1.1.0 — Multi-node clusters (`esl.Cluster`)
 
-> **设计已定稿**：[docs/design/cluster-v1.1.md](design/cluster-v1.1.md)。实现以该文档为准。
+> **已实现，待合并**（分支 `feat/v1.1-cluster`）：[设计文档](design/cluster-v1.1.md) ·
+> [API 复核报告](../reports/cluster-api-review-v1.1.0.md) ·
+> [发布说明](release-notes-v1.1.0.md)。
 
 **Motivation.** FreeSWITCH's `mod_sofia` clustering (shared ODBC, `distributed`,
 `sofia recover`) solves registration/call recovery, but each FreeSWITCH process
