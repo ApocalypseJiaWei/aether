@@ -5,9 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"io"
 	"net"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -70,9 +68,6 @@ func (s *session) close() {
 	s.once.Do(func() {
 		close(s.closed)
 		_ = s.conn.Close()
-		if s.onClose != nil {
-			s.onClose()
-		}
 	})
 }
 
@@ -249,17 +244,26 @@ func (c *Call) Dropped() int64 { return c.dropped.Load() }
 // Subscribe asks FreeSWITCH to stream this channel's events over the socket.
 func (c *Call) Subscribe(ctx context.Context) error {
 	if c.closed.Load() {
-		return ErrCallClosed
+		return fmt.Errorf("inbound: subscribe %s: %w", c.UUID(), ErrCallClosed)
 	}
-	return c.sess.send(ctx, "myevents")
+	if err := c.sess.send(ctx, "myevents"); err != nil {
+		return fmt.Errorf("inbound: subscribe %s: %w", c.UUID(), err)
+	}
+	return nil
 }
 
 // Execute runs a dialplan application on the channel.
+//
+// Failures are wrapped with the application name and channel UUID: in a busy
+// server "command rejected" alone does not tell you which call or which step.
 func (c *Call) Execute(ctx context.Context, app, args string) error {
 	if c.closed.Load() {
-		return ErrCallClosed
+		return fmt.Errorf("inbound: %s %s: %w", app, c.UUID(), ErrCallClosed)
 	}
-	return c.sess.execute(ctx, c.UUID(), app, args)
+	if err := c.sess.execute(ctx, c.UUID(), app, args); err != nil {
+		return fmt.Errorf("inbound: %s %s: %w", app, c.UUID(), err)
+	}
+	return nil
 }
 
 // Answer answers the call.
@@ -316,18 +320,18 @@ func (c *Call) GetVar(ctx context.Context, name string) (string, error) {
 	defer c.sess.cmdMu.Unlock()
 
 	if err := writeCommand(c.sess.w, "getvar "+name); err != nil {
-		return "", err
+		return "", fmt.Errorf("inbound: getvar %s: %w", name, err)
 	}
 	if err := c.sess.w.Flush(); err != nil {
-		return "", err
+		return "", fmt.Errorf("inbound: getvar %s: %w", name, err)
 	}
 	select {
 	case f := <-c.sess.replies:
 		return strings.TrimSpace(f.Get("Reply-Text")), nil
 	case <-c.sess.closed:
-		return "", ErrCallClosed
+		return "", fmt.Errorf("inbound: getvar %s: %w", name, ErrCallClosed)
 	case <-ctx.Done():
-		return "", ctx.Err()
+		return "", fmt.Errorf("inbound: getvar %s: %w", name, ctx.Err())
 	}
 }
 
@@ -397,12 +401,3 @@ func (c Config) sessionTimeout() time.Duration {
 	}
 	return defaultSessionTimeout
 }
-
-// readAll drains a connection (used by tests and the reject path).
-func readAll(r io.Reader) string {
-	b, _ := io.ReadAll(r)
-	return string(b)
-}
-
-// parseInt parses a decimal int, returning 0 on error (stats helper).
-func parseInt(s string) int { n, _ := strconv.Atoi(strings.TrimSpace(s)); return n }

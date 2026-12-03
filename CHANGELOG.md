@@ -8,7 +8,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Planned
 
-- Prometheus/OpenTelemetry exporter and state reconciliation helpers (v1.3.0).
+- TLS listener (`inbound.Config.TLS`) plus `Server.Metrics()` — v1.3.0.
+  See [docs/design/inbound-v1.2.1.md](docs/design/inbound-v1.2.1.md).
+
+## [1.2.1] - 2026-12-03
+
+### Changed
+
+- Command errors now say **which** application and channel failed, e.g.
+  `inbound: playback 6e58...: command rejected: -ERR FILE NOT FOUND`. In a busy
+  server "command rejected" alone is not actionable.
+
+### Added
+
+- `TestConcurrentSessionsSynthetic` — drives the wire protocol directly (a real
+  captured `connect` reply) to measure server capacity without FreeSWITCH's dial
+  rate getting in the way: 200/500/1000 concurrent sessions, goroutines return
+  to baseline.
+- `scripts/inbound-soak.sh` — sustained load with periodic sampling, asserting
+  goroutines and heap do not grow.
+
+### Testing
+
+- `inbound` statement coverage 86% → **90.5%**.
+- Load: 50/100/200 real loopback calls (all completed, no dropped events) and
+  1000 synthetic sessions in 103 ms.
+- Soak: 30 minutes of continuous calls, goroutine and heap flat.
+- Every control method (`Answer`/`Playback`/`Bridge`/`Record`/`Hangup`/
+  `Linger`/`NoLinger`) covered by a wire-level assertion.
 
 ## [1.2.0] - 2026-12-03
 
@@ -214,7 +241,8 @@ connection.
   disconnects.
 - Engineering reports: [reports/](reports/).
 
-[Unreleased]: https://github.com/ApocalypseJiaWei/aether/compare/v1.2.0...HEAD
+[Unreleased]: https://github.com/ApocalypseJiaWei/aether/compare/v1.2.1...HEAD
+[1.2.1]: https://github.com/ApocalypseJiaWei/aether/releases/tag/v1.2.1
 [1.2.0]: https://github.com/ApocalypseJiaWei/aether/releases/tag/v1.2.0
 [1.1.0]: https://github.com/ApocalypseJiaWei/aether/releases/tag/v1.1.0
 [1.0.1]: https://github.com/ApocalypseJiaWei/aether/releases/tag/v1.0.1

@@ -17,7 +17,8 @@ You write call logic; Aether owns the connection.
 
 | Aether 版本 | FreeSWITCH 版本 | Go | 已验证范围 |
 |---|---|---|---|
-| **v1.2.0**（最新） | **1.11.1** | 1.23 – 1.25 | Inbound 真机 8 项 + 50 并发压测 + 双节点 Cluster 6 例 + v1.0.x 25 例回归 + 兼容性自检 9/9 |
+| **v1.2.1**（最新） | **1.11.1** | 1.23 – 1.25 | Inbound 真机 8 项 + 200 真实并发/1000 合成并发 + 30 分钟长稳 + 双节点 Cluster 6 例 + v1.0.x 25 例回归 |
+| v1.2.0 | **1.11.1** | 1.23 – 1.25 | Inbound 真机 8 项 + 50 并发压测 + 双节点 Cluster 6 例 + v1.0.x 25 例回归 + 兼容性自检 9/9 |
 | v1.1.0 | **1.11.1** | 1.23 – 1.25 | 双节点 Cluster 6 例（含不双呼）+ v1.0.x 单池 25 例回归 + 兼容性自检 9/9 |
 | v1.0.1 | **1.11.1** | 1.23 – 1.25 | 25 个真机用例（含通话/桥接/录音/DTMF/拒接/断链恢复）+ 兼容性自检 9/9 |
 | v1.0.0 | 1.11.1 | 1.23 – 1.25 | 24 个真机用例 + 兼容性自检 9/9 |
@@ -205,6 +206,26 @@ _ = srv.Serve(ctx)
   </condition>
 </extension>
 ```
+
+### Capacity
+
+Inbound is **one TCP connection per call**, so size it by file descriptors, not
+by a pool:
+
+```
+peak connections ≈ inbound CPS × call duration × 1.2 (headroom)
+aether fds      ≈ peak connections + ~10
+```
+
+A 50 CPS inbound load with 60 s calls peaks at ~3600 simultaneous sockets. Set
+`MaxSessions` just below the fd limit (or the limit you want to defend), keep
+`SessionTimeout` finite, and watch `Stats().Rejected` — a rising reject count
+means FreeSWITCH is being turned away, which is the intended back-pressure.
+
+Measured on one container (FreeSWITCH 1.11.1, synthetic protocol clients):
+1000 concurrent sessions accepted and completed in 103 ms, goroutines back to
+baseline. Real call concurrency is bounded by FreeSWITCH's dial rate, not by the
+server.
 
 Notes from the lab that matter in production:
 

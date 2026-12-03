@@ -116,3 +116,143 @@ func TestMalformedFrameClosesSession(t *testing.T) {
 		t.Fatal("坏帧后会话未关闭")
 	}
 }
+
+// TestApplicationWrappers 覆盖所有控制方法的线上命令（app 名与参数）。
+func TestApplicationWrappers(t *testing.T) {
+	cases := []struct {
+		name    string
+		call    func(ctx context.Context, c *Call) error
+		wantApp string
+		wantArg string
+	}{
+		{"Answer", func(ctx context.Context, c *Call) error { return c.Answer(ctx) }, "answer", ""},
+		{"Playback", func(ctx context.Context, c *Call) error { return c.Playback(ctx, "ivr/a.wav") }, "playback", "ivr/a.wav"},
+		{"Bridge", func(ctx context.Context, c *Call) error { return c.Bridge(ctx, "user/1001") }, "bridge", "user/1001"},
+		{"Record", func(ctx context.Context, c *Call) error { return c.Record(ctx, "/tmp/r.wav") }, "record", "/tmp/r.wav"},
+		{"Hangup", func(ctx context.Context, c *Call) error { return c.Hangup(ctx, "NORMAL_CLEARING") }, "hangup", "NORMAL_CLEARING"},
+		{"Execute", func(ctx context.Context, c *Call) error { return c.Execute(ctx, "play_and_get_digits", "4 4 3") }, "play_and_get_digits", "4 4 3"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c, fs := newTestCall(t)
+			errc := make(chan error, 1)
+			go func() { errc <- tc.call(context.Background(), c) }()
+
+			cmd := fs.readCommand()
+			if !strings.Contains(cmd, "execute-app-name: "+tc.wantApp) {
+				t.Errorf("缺少 execute-app-name: %s，实际:\n%s", tc.wantApp, cmd)
+			}
+			if tc.wantArg != "" && !strings.Contains(cmd, "execute-app-arg: "+tc.wantArg) {
+				t.Errorf("缺少 execute-app-arg: %s，实际:\n%s", tc.wantArg, cmd)
+			}
+			fs.sendReply("+OK")
+			select {
+			case err := <-errc:
+				if err != nil {
+					t.Errorf("%s 返回错误: %v", tc.name, err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatalf("%s 未返回", tc.name)
+			}
+		})
+	}
+}
+
+// TestLingerCommands 验证 linger / nolinger 的线上格式。
+func TestLingerCommands(t *testing.T) {
+	c, fs := newTestCall(t)
+
+	go func() { _ = c.Linger(context.Background(), 5) }()
+	if cmd := fs.readCommand(); strings.TrimSpace(cmd) != "linger 5" {
+		t.Errorf("linger 5 命令错误: %q", cmd)
+	}
+	fs.sendReply("+OK")
+
+	go func() { _ = c.Linger(context.Background(), 0) }()
+	if cmd := fs.readCommand(); strings.TrimSpace(cmd) != "linger" {
+		t.Errorf("linger（无参）命令错误: %q", cmd)
+	}
+	fs.sendReply("+OK")
+
+	go func() { _ = c.NoLinger(context.Background()) }()
+	if cmd := fs.readCommand(); strings.TrimSpace(cmd) != "nolinger" {
+		t.Errorf("nolinger 命令错误: %q", cmd)
+	}
+	fs.sendReply("+OK")
+}
+
+// TestCommandErrorIncludesContext 验证错误信息带应用名与 UUID（排障用）。
+func TestCommandErrorIncludesContext(t *testing.T) {
+	c, fs := newTestCall(t)
+	errc := make(chan error, 1)
+	go func() { errc <- c.Playback(context.Background(), "x.wav") }()
+	_ = fs.readCommand()
+	fs.sendReply("-ERR FILE NOT FOUND")
+
+	select {
+	case err := <-errc:
+		msg := err.Error()
+		for _, want := range []string{"playback", "uuid-1", "FILE NOT FOUND"} {
+			if !strings.Contains(msg, want) {
+				t.Errorf("错误信息缺少 %q: %s", want, msg)
+			}
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("未返回")
+	}
+}
+
+// TestWriteErrorPropagates 验证写失败（对端已关）时错误能被带出。
+func TestWriteErrorPropagates(t *testing.T) {
+	c, fs := newTestCall(t)
+	_ = fs.conn.Close()
+	time.Sleep(50 * time.Millisecond) // 让服务端感知关闭
+	err := c.Execute(context.Background(), "answer", "")
+	if err == nil {
+		t.Fatal("对端已关闭时应返回错误")
+	}
+	if !strings.Contains(err.Error(), "answer") {
+		t.Errorf("错误应包含应用名: %v", err)
+	}
+}
+
+// TestHandshakeWriteError 验证握手阶段写失败会报错。
+func TestHandshakeWriteError(t *testing.T) {
+	a, b := tcpPair(t)
+	_ = b.Close()
+	s := newSession(a)
+	if _, err := s.handshake(context.Background()); err == nil {
+		t.Fatal("对端关闭时握手应失败")
+	}
+}
+
+// TestHeaderExactCase 覆盖头查找的精确命中分支（不经过大小写回退）。
+func TestHeaderExactCase(t *testing.T) {
+	c, _ := newTestCall(t)
+	c.data.Headers = map[string]string{"Channel-Name": "exact"}
+	if got := c.Header("Channel-Name"); got != "exact" {
+		t.Errorf("精确匹配失败: %q", got)
+	}
+	// ChannelName 优先用解析字段
+	c.data.ChannelName = "parsed"
+	if got := c.ChannelName(); got != "parsed" {
+		t.Errorf("应优先返回解析字段，得到 %q", got)
+	}
+}
+
+// TestUnsolicitedReplyCounted 验证无人认领的 command/reply 会被计数而不是阻塞。
+func TestUnsolicitedReplyCounted(t *testing.T) {
+	c, fs := newTestCall(t)
+	// 没有任何命令在等，直接塞一条回复
+	for i := 0; i < 5; i++ {
+		fs.sendReply("+OK")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if c.Dropped() > 0 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("无人认领的回复应被计数，Dropped=%d", c.Dropped())
+}
