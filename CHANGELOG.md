@@ -33,7 +33,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `inbound` statement coverage 86% → **90.5%**.
 - Load: 50/100/200 real loopback calls (all completed, no dropped events) and
   1000 synthetic sessions in 103 ms.
-- Soak: 30 minutes of continuous calls, goroutine and heap flat.
+- Soak: 30 minutes of continuous calls — **7090 calls accepted and completed,
+  0 rejected, 0 dropped events**, goroutines 3 → peak 35 → back to 5, heap
+  2.7 MB → 2.9 MB (flat).
 - Every control method (`Answer`/`Playback`/`Bridge`/`Record`/`Hangup`/
   `Linger`/`NoLinger`) covered by a wire-level assertion.
 

@@ -46,6 +46,9 @@ inbound: playback 6e58...: command rejected: -ERR FILE NOT FOUND
 `scripts/inbound-soak.sh`：持续发起呼叫，按分钟采样 goroutine 与堆，
 断言不单调上涨（失败会打印完整日志）。
 
+**30 分钟实测**：7090 通全部接受并完成、0 拒绝、0 丢弃；goroutine 3 → 峰值 35
+→ 回落 5；堆 2.7 MB → 2.9 MB（持平）。
+
 ### 4. 覆盖率与死代码
 
 - `inbound` 语句覆盖率 86% → **90.5%**；
@@ -65,7 +68,7 @@ inbound: playback 6e58...: command rejected: -ERR FILE NOT FOUND
 | 单测 | `inbound` 90.5%，全量 `-race` 全绿 |
 | 真实并发 | 50/100/200 全部完成、0 事件丢弃 |
 | 合成并发 | 1000 会话 103 ms，goroutine 回落 |
-| 长稳 | 30 分钟持续呼叫，goroutine/堆持平 |
+| 长稳 | 30 分钟 7090 通，0 失败，goroutine/堆持平 |
 | 回归 | v1.0.x 25 例 + v1.1.0 双节点 6 例 + v1.2.0 inbound 真机 8 项 |
 
 ## 已知边界
