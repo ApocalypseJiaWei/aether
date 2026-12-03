@@ -1,6 +1,10 @@
 package esl
 
 // CallOption customises placement for a single call.
+//
+// The option set is closed: build options with WithNode, WithRoute, WithKey and
+// WithZone. The type is exported so method signatures can name it, not so
+// callers can define their own.
 type CallOption func(*callOptions)
 
 // callOptions is the resolved set of placement hints.

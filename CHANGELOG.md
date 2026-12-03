@@ -8,10 +8,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Planned
 
-- `esl.Cluster` for multi-node FreeSWITCH deployments (routing policies,
-  node failover, cluster-wide health) — v1.1.0, target 2027-01-08.
 - Library-provided inbound server (`inbound.Server`, business only writes a
   handler) — v1.2.0, target 2027-03-05.
+
+## [1.1.0] - 2026-12-03
+
+### Added
+
+- **`esl.Cluster` — multi-node placement and failover.** One process manages
+  several FreeSWITCH nodes; each node is still an ordinary `Pool`, so
+  reconnect, heartbeat, the slot watchdog and the split event plane all apply
+  per node.
+  - Policies: `RoundRobin` (default), `LeastActive`, `HashKey`, `Priority`.
+  - `Node.Routes` + `ClusterConfig.RouteRules`: business code passes a phone
+    number and never names a trunk. Longest-prefix matching resolves the route;
+    nodes that do not declare it are filtered out, and an unmatched explicit
+    route fails with `ErrRouteUnavailable` instead of dialling the wrong carrier.
+  - `RouteGateway` / `RouteUser` / `RouteLoopback` builders for the dial string.
+  - `ClusterStats`: per-node `PoolStats` plus `Placements`, `Failovers`,
+    `UncertainCalls`, `RouteMismatches`.
+  - `RefreshRoutes` cross-checks declared routes against `api sofia status` at
+    start-up; mismatches are reported, never used for routing.
+
+- **`ErrCallUncertain` — the no-double-dial guarantee.** An originate whose
+  reply never arrives (timeout, cancellation) may already have dialled the
+  customer. `Cluster.Originate` classifies that case as *unknown*, returns
+  `ErrCallUncertain`, counts it in `UncertainCalls`, and **never retries on
+  another node**. Only failures that provably happened before the command
+  reached FreeSWITCH (write failure, closed connection) trigger a node switch.
+
+### Testing
+
+- 118 test functions; `policy.go` and `failover.go` at 100% statement coverage.
+- `scripts/cluster-test.sh`: two FreeSWITCH containers + four softphones; six
+  live cases including `UncertainDoesNotDoubleDial`, which asserts that the
+  healthy node's channel count does not move when an originate goes unanswered.
+- Existing 25 single-pool live cases still pass unchanged.
 
 See [docs/ROADMAP.md](docs/ROADMAP.md) and [docs/RELEASE-PLAN.md](docs/RELEASE-PLAN.md).
 
@@ -128,6 +160,7 @@ connection.
   disconnects.
 - Engineering reports: [reports/](reports/).
 
-[Unreleased]: https://github.com/ApocalypseJiaWei/aether/compare/v1.0.1...HEAD
+[Unreleased]: https://github.com/ApocalypseJiaWei/aether/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/ApocalypseJiaWei/aether/releases/tag/v1.1.0
 [1.0.1]: https://github.com/ApocalypseJiaWei/aether/releases/tag/v1.0.1
 [1.0.0]: https://github.com/ApocalypseJiaWei/aether/releases/tag/v1.0.0
