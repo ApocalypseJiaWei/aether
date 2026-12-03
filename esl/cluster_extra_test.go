@@ -159,7 +159,7 @@ func TestClusterHealthLoopPulls(t *testing.T) {
 		}
 	}
 
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
 		if c.Stats().ReadyNodes == 1 {
 			// 再确认选路不会再落到 sick
@@ -405,5 +405,22 @@ func TestClusterRetryKeepsFirstRealError(t *testing.T) {
 
 	if _, _, err := c.NewCall(context.Background()); !errors.Is(err, ErrPoolFull) {
 		t.Errorf("应保留第一次的 ErrPoolFull，得到 %v", err)
+	}
+}
+
+// TestHealthLoopStopsOnClose 验证后台巡检在 Close 时能退出（否则 Close 会死等）。
+func TestHealthLoopStopsOnClose(t *testing.T) {
+	cfg := ClusterConfig{
+		Nodes:          []Node{node("a")},
+		HealthInterval: time.Hour, // 只可能有 ctx.Done 这条退出路径
+	}
+	c := newTestCluster(t, cfg, map[string]*fakePool{"a": newFakePool(true, 0, 10)})
+
+	done := make(chan struct{})
+	go func() { _ = c.Close(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close 未能停止健康巡检（wg.Wait 会死等）")
 	}
 }

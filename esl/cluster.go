@@ -93,11 +93,12 @@ type Cluster struct {
 
 	cursor atomic.Uint64
 
-	mu       sync.RWMutex
-	closed   bool
-	routes   map[string]*routeState
-	failover atomic.Int64
-	routeMM  atomic.Int64
+	mu        sync.RWMutex
+	closed    bool
+	routes    map[string]*routeState
+	failover  atomic.Int64
+	routeMM   atomic.Int64
+	uncertain atomic.Int64
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -249,46 +250,71 @@ func (c *Cluster) NewCall(ctx context.Context, opts ...CallOption) (*Call, strin
 }
 
 func (c *Cluster) newCall(ctx context.Context, o callOptions) (*Call, string, error) {
-	c.mu.RLock()
-	closed := c.closed
-	c.mu.RUnlock()
-	if closed {
-		return nil, "", ErrPoolClosed
+	if err := c.closedErr(); err != nil {
+		return nil, "", err
 	}
 
 	tried := make(map[string]bool, len(c.nodes))
 	var lastErr error
 	for attempt := 0; attempt < c.cfg.MaxAttempts; attempt++ {
-		_, node, err := c.pick(o, tried)
-		if err != nil {
+		r := c.acquireOnce(ctx, o, tried)
+		if r.err == nil {
+			return r.call, r.node.cfg.Name, nil
+		}
+		if r.node == nil {
+			// 选路阶段就失败了：换节点也选不出来，除非之前有过真实错误
 			if lastErr != nil {
 				return nil, "", lastErr
 			}
-			return nil, "", err
+			return nil, "", r.err
 		}
-		call, err := node.pool.NewCall(ctx)
-		if err != nil {
-			// 只有"命令尚未发出"的失败才允许换节点
-			if !isPlacementRetryable(err) {
-				return nil, "", err
-			}
-			lastErr = err
-			tried[node.cfg.Name] = true
-			if o.node != "" {
-				// 显式指定节点时不做切换：调用方要的就是这台
-				return nil, "", err
-			}
+		// 指定节点失败，或错误不属于"命令未发出"：不切换
+		if o.node != "" || !isPlacementRetryable(r.err) {
+			return nil, "", r.err
+		}
+		lastErr = r.err
+	}
+	// 同 Originate：循环内每次失败都会设置 lastErr
+	return nil, "", lastErr
+}
+
+// acquireResult is the outcome of one placement attempt.
+type acquireResult struct {
+	call *Call
+	node *clusterNode
+	err  error
+}
+
+// acquireOnce picks a node and acquires a Call from it. On failure it marks the
+// node as tried so the caller's next attempt cannot pick it again; the caller
+// decides whether to retry at all.
+func (c *Cluster) acquireOnce(ctx context.Context, o callOptions, tried map[string]bool) acquireResult {
+	_, node, err := c.pick(o, tried)
+	if err != nil {
+		return acquireResult{err: err}
+	}
+	call, err := node.pool.NewCall(ctx)
+	if err != nil {
+		tried[node.cfg.Name] = true
+		// 只有"允许切换"时才算一次 failover：指定节点失败不切换，也不该计数
+		if o.node == "" && isPlacementRetryable(err) {
 			c.failover.Add(1)
 			c.logf("cluster: node=%s acquire failed (%v), trying another node", node.cfg.Name, err)
-			continue
 		}
-		node.placements.Add(1)
-		return call, node.cfg.Name, nil
+		return acquireResult{node: node, err: err}
 	}
-	if lastErr == nil {
-		lastErr = ErrUnavailable
+	node.placements.Add(1)
+	return acquireResult{call: call, node: node}
+}
+
+// closedErr returns ErrPoolClosed when the cluster is closed.
+func (c *Cluster) closedErr() error {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.closed {
+		return ErrPoolClosed
 	}
-	return nil, "", lastErr
+	return nil
 }
 
 // isPlacementRetryable reports whether an acquisition error happened before any
@@ -534,6 +560,9 @@ type ClusterStats struct {
 	Capacity    int
 	Placements  map[string]int64
 	Failovers   int64
+	// UncertainCalls counts originates whose outcome could not be confirmed.
+	// A non-zero value is an alarm: check FreeSWITCH before retrying.
+	UncertainCalls int64
 	// RouteMismatches counts nodes whose declared routes differ from the last
 	// successful probe. Treat a rising value as a configuration drift alarm.
 	RouteMismatches int64
@@ -550,6 +579,7 @@ func (c *Cluster) Stats() ClusterStats {
 		Placements:      make(map[string]int64, len(c.nodes)),
 		Nodes:           make(map[string]PoolStats, len(c.nodes)),
 		Failovers:       c.failover.Load(),
+		UncertainCalls:  c.uncertain.Load(),
 		RouteMismatches: c.routeMM.Load(),
 	}
 	for _, n := range c.nodes {

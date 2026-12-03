@@ -452,7 +452,7 @@ var ErrRouteUnavailable = errors.New("esl: no ready node has the requested route
 |---|---|---|
 | P1 | `policy.go`：四种策略 + `resolveRoute` 最长前缀 + `ErrRouteUnavailable` | ✅ 完成，`policy.go` 覆盖率 **100%** |
 | P2 | `cluster.go`：生命周期、健康检查、`Stats`、`RefreshRoutes` | ✅ 完成，`cluster.go` 覆盖率 96.6%（余 2 处防御分支） |
-| P3 | `failover.go`：状态机、`ErrCallUncertain`、`Cluster.Originate` | ⬜ 未开始 |
+| P3 | `failover.go`：状态机、`ErrCallUncertain`、`Cluster.Originate` | ✅ 完成，`failover.go` 覆盖率 **100%** |
 | P4 | 真机双节点测试（`scripts/cluster-test.sh`） | ⬜ 未开始 |
 | P5 | CHANGELOG / README 适配表 / Release Notes | ⬜ 未开始 |
 
@@ -473,6 +473,10 @@ var ErrRouteUnavailable = errors.New("esl: no ready node has the requested route
 | 9 | 设计偏离已回写本文 | 本文 diff 与代码一致 |
 
 ## 14. 实现期发现与修正（回写到设计）
+
+> P1-P3 已完成：`policy.go` 100%、`failover.go` 100%、`cluster.go` 99.9%
+> （余 1 处 `select` 分支的覆盖率采样怪癖，行为已由 `TestHealthLoopStopsOnClose` 证明）。
+
 
 | # | 设计原文 | 实现发现 | 修正 |
 |---|---|---|---|

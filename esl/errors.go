@@ -21,6 +21,11 @@ var (
 	// a call out through the wrong trunk is worse than failing.
 	ErrRouteUnavailable = errors.New("esl: no ready node has the requested route")
 
+	// ErrCallUncertain means the originate command was written but no reply
+	// arrived: FreeSWITCH may or may not have started the call. Do NOT retry
+	// originate blindly — check the switch first, or a double dial is possible.
+	ErrCallUncertain = errors.New("esl: originate outcome unknown (command may have reached FreeSWITCH)")
+
 	// ErrCallClosed is returned when operating on a closed Call.
 	ErrCallClosed = errors.New("esl: call closed")
 
