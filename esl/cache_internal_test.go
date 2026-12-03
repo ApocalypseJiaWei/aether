@@ -87,6 +87,9 @@ func TestEventCacheBounded(t *testing.T) {
 }
 
 // TestEventCacheTTL 验证空闲后会按 TTL 淘汰，长期不订阅的 UUID 不会常驻。
+//
+// 断言全部用轮询而非固定 sleep：TTL 与清扫周期都是 120ms，固定等待（例如等 200ms
+// 再断言"缓存非空"）会与清扫赛跑，在负载高时偶发失败（已踩）。
 func TestEventCacheTTL(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -109,19 +112,30 @@ func TestEventCacheTTL(t *testing.T) {
 	for i := 0; i < 10; i++ {
 		ft.ev <- eventFor(fmt.Sprintf("ttl-%02d", i))
 	}
-	time.Sleep(200 * time.Millisecond)
-	if got := c.CachedEvents(); got == 0 {
-		t.Fatalf("缓存未写入")
-	}
-	before := c.CachedEvents()
 
-	// TTL 到期后应被清扫
-	time.Sleep(600 * time.Millisecond)
-	after := c.CachedEvents()
-	if after != 0 {
-		t.Fatalf("过期事件未被清理：清理前 %d 条，600ms 后仍有 %d 条", before, after)
+	// 1) 等到缓存确实写入（TTL 内完成，最多等 1s）
+	var before int
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		if before = c.CachedEvents(); before > 0 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
-	t.Logf("✅ 事件缓存按 TTL 淘汰：%d 条 → %d 条", before, after)
+	if before == 0 {
+		t.Fatal("缓存未写入")
+	}
+
+	// 2) 等到 TTL 过期并被清扫（最多等 2s）
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if c.CachedEvents() == 0 {
+			t.Logf("✅ 事件缓存按 TTL 淘汰：%d 条 → 0 条", before)
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("过期事件未被清理：清理前 %d 条，2s 后仍有 %d 条", before, c.CachedEvents())
 }
 
 // TestEventCacheServesSubscribeRace 确认限界之后，竞态缓存仍然有效：
