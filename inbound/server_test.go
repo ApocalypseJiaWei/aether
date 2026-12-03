@@ -362,8 +362,9 @@ func TestEventsDeliveredAndDropped(t *testing.T) {
 	}
 }
 
-// TestHangupClosesCall 验证挂断命令的线上格式，且返回后 Call 立即关闭。
-func TestHangupClosesCall(t *testing.T) {
+// TestHangupSendsCommand 验证挂断命令的线上格式（不主动关 socket，
+// 以便继续收 CHANNEL_HANGUP_COMPLETE 这类尾随事件）。
+func TestHangupSendsCommand(t *testing.T) {
 	errc := make(chan error, 1)
 	srv := startServer(t, Config{Handler: func(ctx context.Context, c *Call) {
 		errc <- c.Hangup(ctx, "NORMAL_CLEARING")
@@ -388,6 +389,10 @@ func TestHangupClosesCall(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("Hangup 未返回")
 	}
+
+	// 挂断应答之后 socket 仍应开着：对端还能继续推事件
+	fs.write([]byte("Content-Type: text/event-plain\nContent-Length: 42\n\nEvent-Name: CHANNEL_HANGUP_COMPLETE\n"))
+	time.Sleep(100 * time.Millisecond)
 }
 
 // TestHandshakeFailureIsCounted 验证握手失败被计数且不影响服务继续 accept。

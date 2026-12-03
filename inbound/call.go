@@ -276,16 +276,29 @@ func (c *Call) Bridge(ctx context.Context, destination string) error {
 }
 
 // Hangup hangs up with the given cause (empty = NORMAL_CLEARING).
+//
+// It deliberately does not close the socket: FreeSWITCH keeps sending trailing
+// events (CHANNEL_HANGUP_COMPLETE and friends) and closes the socket itself.
+// Handlers that want to drain them should keep ranging over Events until Done
+// fires; handlers that are finished can simply return.
 func (c *Call) Hangup(ctx context.Context, cause string) error {
 	if cause == "" {
 		cause = "NORMAL_CLEARING"
 	}
-	err := c.Execute(ctx, "hangup", cause)
-	// 挂断后 FreeSWITCH 会关掉 socket；把本地状态一并置为关闭，避免后续
-	// 命令一直等到超时。
-	c.Close()
-	return err
+	return c.Execute(ctx, "hangup", cause)
 }
+
+// Linger asks FreeSWITCH to keep the socket open for a while after the call
+// ends, so trailing events can still be read. Zero means "until disconnect".
+func (c *Call) Linger(ctx context.Context, seconds int) error {
+	if seconds <= 0 {
+		return c.sess.send(ctx, "linger")
+	}
+	return c.sess.send(ctx, fmt.Sprintf("linger %d", seconds))
+}
+
+// NoLinger cancels a previous Linger.
+func (c *Call) NoLinger(ctx context.Context) error { return c.sess.send(ctx, "nolinger") }
 
 // Record records the call to path (stereo, both legs).
 func (c *Call) Record(ctx context.Context, path string) error {

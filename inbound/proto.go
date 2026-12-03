@@ -20,6 +20,7 @@ package inbound
 
 import (
 	"bufio"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -111,7 +112,53 @@ func readFrame(r *bufio.Reader) (*Frame, error) {
 			f.Body = string(buf)
 		}
 	}
+
+	// 事件帧的正文才是事件头：text/event-plain 是 URL 编码的 Key: Value 行，
+	// text/event-json 是 JSON。不合并的话 Event-Name 之类的字段会是空的
+	// （实测踩过：myevents 收到的帧外层只有 Content-Type/Content-Length）。
+	switch f.ContentType() {
+	case "text/event-plain":
+		mergePlainEvent(f)
+	case "text/event-json":
+		mergeJSONEvent(f)
+	}
 	return f, nil
+}
+
+// mergePlainEvent 把 text/event-plain 正文里的头合并进 Frame。
+func mergePlainEvent(f *Frame) {
+	for _, line := range strings.Split(f.Body, "\n") {
+		line = strings.TrimRight(line, "\r")
+		if line == "" {
+			continue
+		}
+		idx := strings.Index(line, ":")
+		if idx <= 0 {
+			continue
+		}
+		key := strings.TrimSpace(line[:idx])
+		raw := strings.TrimSpace(line[idx+1:])
+		if v, err := url.QueryUnescape(raw); err == nil {
+			f.Headers[key] = v
+		} else {
+			f.Headers[key] = raw
+		}
+	}
+}
+
+// mergeJSONEvent 把 text/event-json 正文里的字段合并进 Frame（值统一转字符串）。
+func mergeJSONEvent(f *Frame) {
+	var m map[string]any
+	if err := json.Unmarshal([]byte(f.Body), &m); err != nil {
+		return
+	}
+	for k, v := range m {
+		if s, ok := v.(string); ok {
+			f.Headers[k] = s
+			continue
+		}
+		f.Headers[k] = fmt.Sprint(v)
+	}
 }
 
 // writeCommand writes one command line followed by the blank line that

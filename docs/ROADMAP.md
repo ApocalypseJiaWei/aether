@@ -67,6 +67,9 @@ call, node, err := c.NewCall(ctx, esl.WithKey(tenantID))
 > 关键点：outbound socket 是**服务端先说话**，第一条必须是 `connect`；
 > FS 回一个 `CHANNEL_DATA` 帧（含 UUID/主被叫/context/全部通道变量）。
 > P1 已实现 `inbound` 包并在真机验证：接起 + 挂断全链路通过。
+> P2 已验证：dialplan 写法下 `async full` 生效（`mode=async control=full`）、
+> `myevents` 事件流可用（PARK/EXECUTE/ANSWER/DTMF/HANGUP_COMPLETE）、
+> 尾随事件不丢。可重复脚本：`scripts/inbound-live.sh`。
 >
 > 评估于 2026-12-01 / 2026-12-02。
 > 定位：**由 aether 提供呼入服务端（不是业务自己写监听器）**，排在 v1.1 Cluster 之后。

@@ -32,6 +32,15 @@ func main() {
 				c.SocketMode(), c.Control(), len(c.Headers()))
 			if err := c.Subscribe(ctx); err != nil {
 				fmt.Println("SUBSCRIBE ERR", err)
+			} else {
+				// 事件流验证：把每条事件的类型与关键字段打出来
+				go func() {
+					for ev := range c.Events() {
+						fmt.Printf("EVENT %s app=%s digits=%s cause=%s\n",
+							ev.Get("Event-Name"), ev.Get("Application"),
+							ev.Get("DTMF-Digit"), ev.Get("Hangup-Cause"))
+					}
+				}()
 			}
 			if err := c.Answer(ctx); err != nil {
 				fmt.Println("ANSWER ERR", err)
@@ -49,6 +58,12 @@ func main() {
 				return
 			}
 			fmt.Println("HUNGUP", c.UUID())
+			// 挂断后继续收尾随事件（CHANNEL_HANGUP_COMPLETE），最多等 3 秒
+			select {
+			case <-c.Done():
+			case <-time.After(3 * time.Second):
+				fmt.Println("DONE TIMEOUT", c.UUID())
+			}
 		},
 	})
 	if err != nil {

@@ -6,6 +6,7 @@ import (
 	"context"
 	"net"
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -224,3 +225,47 @@ func tcpPair(t *testing.T) (net.Conn, net.Conn) {
 }
 
 var _ = context.Background // 保持导入被使用
+
+// TestReadFrameEventPlain 验证 text/event-plain：事件头在正文里且被 percent 编码。
+// 这是 myevents 实测遇到过的形状（外层只有 Content-Type/Content-Length）。
+func TestReadFrameEventPlain(t *testing.T) {
+	body := "Event-Name: CHANNEL_ANSWER\n" +
+		"Unique-ID: abc-123\n" +
+		"Channel-Caller-ID-Number: 1001\n" +
+		"Application: playback\n" +
+		"variable_digits: 5\n"
+	raw := "Content-Type: text/event-plain\nContent-Length: " +
+		strconv.Itoa(len(body)) + "\n\n" + body
+
+	f, err := readFrame(bufio.NewReader(strings.NewReader(raw)))
+	if err != nil {
+		t.Fatalf("readFrame: %v", err)
+	}
+	if got := f.Get("Event-Name"); got != "CHANNEL_ANSWER" {
+		t.Errorf("Event-Name = %q，期望从正文合并出来", got)
+	}
+	if got := f.Get("Unique-ID"); got != "abc-123" {
+		t.Errorf("Unique-ID = %q", got)
+	}
+	if got := f.Get("Channel-Caller-ID-Number"); got != "1001" {
+		t.Errorf("Caller = %q", got)
+	}
+}
+
+// TestReadFrameEventJSON 验证 text/event-json 正文合并。
+func TestReadFrameEventJSON(t *testing.T) {
+	body := `{"Event-Name":"DTMF","DTMF-Digit":"5","Event-Sequence":42}`
+	raw := "Content-Type: text/event-json\nContent-Length: " +
+		strconv.Itoa(len(body)) + "\n\n" + body
+
+	f, err := readFrame(bufio.NewReader(strings.NewReader(raw)))
+	if err != nil {
+		t.Fatalf("readFrame: %v", err)
+	}
+	if f.Get("Event-Name") != "DTMF" || f.Get("DTMF-Digit") != "5" {
+		t.Errorf("JSON 事件合并失败: %v", f.Headers)
+	}
+	if f.Get("Event-Sequence") != "42" {
+		t.Errorf("非字符串字段应转成字符串，得到 %q", f.Get("Event-Sequence"))
+	}
+}
