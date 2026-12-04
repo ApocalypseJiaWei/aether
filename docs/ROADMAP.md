@@ -10,7 +10,7 @@ watchdog, split event plane, observability, full softphone test lab.
 
 ## v1.1.0 — Multi-node clusters (`esl.Cluster`)
 
-> **已实现，待合并**（分支 `feat/v1.1-cluster`）：[设计文档](design/cluster-v1.1.md) ·
+> **已发布（v1.1.0，分支已合并并删除）**：[设计文档](design/cluster-v1.1.md) ·
 > [API 复核报告](../reports/cluster-api-review-v1.1.0.md) ·
 > [发布说明](release-notes-v1.1.0.md)。
 
@@ -171,21 +171,23 @@ aether/
 
 ```go
 srv, _ := inbound.NewServer(inbound.Config{
-    Addr:           ":8084",              // dialplan: <action application="socket" data="10.0.0.9:8084 async full"/>
-    MaxSessions:    2000,                 // 并发上限（背压：超限直接拒，FS 侧通话失败）
-    SessionTimeout: 10 * time.Minute,     // 兜底：业务卡死也不留悬停通话
-    AllowedCIDRs:   []string{"10.0.0.0/8"}, // 只允许 FS 网段连入
+    Addr:           ":8084",          // dialplan: <action application="socket" data="10.0.0.9:8084 async full"/>
+    MaxSessions:    2000,             // 并发上限（背压：超限直接拒，FS 侧通话失败）
+    SessionTimeout: 10 * time.Minute, // 兜底：业务卡死也不留悬停通话
+    Handler: func(ctx context.Context, c *inbound.Call) {
+        _ = c.Subscribe(ctx)                    // 订阅事件（含 DTMF）
+        _ = c.Answer(ctx)                       // 接起
+        _ = c.Playback(ctx, "ivr/welcome.wav")
+        _ = c.Bridge(ctx, "sofia/gateway/queue/100")
+    },
 })
 
-srv.Handler = func(ctx context.Context, c *inbound.Call) {
-    _ = c.Answer(ctx)                          // 接起
-    _ = c.Playback(ctx, "ivr/welcome.wav")
-    digit, _ := c.ReadDigits(ctx, 1, 5*time.Second) // 收按键
-    _ = c.Bridge(ctx, "sofia/gateway/queue/"+digit)
-}
-
-_ = srv.Serve(ctx)   // 阻塞；Shutdown 支持优雅关停
+_ = srv.Serve(ctx) // 阻塞；Shutdown 支持优雅关停
 ```
+
+> 上面是**已实现**的形态（v1.2.0 起）。以下能力仍在候选列表，文档里不作既成事实：
+> 按键收集便捷方法（`ReadDigits`）、按 CIDR 白名单限制来源（`AllowedCIDRs`）、
+> 事件回放。需要时在后续版本中评估，当前可用 `Events()` + `Execute` 自行组合。
 
 业务不实现监听、不解析帧、不管理连接——与 `Pool` 的"连接对业务不可见"是同一个设计原则。
 
@@ -272,6 +274,14 @@ aether/
 **外呼在 v1.0.0 已完整**（`Originate` 同步/异步、变量、主叫号、`bridge`、录音、DTMF，
 真机 24 用例 + 200 CPS 零失败），**不需要排期**。外呼侧剩余的都是业务层能力
 （pacing、重拨策略、主叫池），归应用侧。
+
+## 已发布补丁与次要版本（v1.2.1 起）
+
+| 版本 | 日期 | 内容 | 文档 |
+|---|---|---|---|
+| v1.2.1 | 2026-12-03 | inbound 加固：错误上下文、合成并发测试、长稳脚本 | [release notes](release-notes-v1.2.1.md) |
+| v1.3.0 | 2026-12-03 | TLS 监听（`Config.TLS`）+ `Server.Metrics()` | [release notes](release-notes-v1.3.0.md) · [设计](design/inbound-v1.3.0.md) |
+| v1.3.1 | 2026-12-04 | 事件两级队列：高负载下不丢 DTMF/挂断 | [release notes](release-notes-v1.3.1.md) |
 
 ## v1.2.0 — operational polish
 

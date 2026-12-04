@@ -82,9 +82,9 @@ type Metrics struct {
     Accepted      int64
     Completed     int64
     Rejected      int64
-    HandshakeFailed int64
+    Handshake     int64
     TLSFailures   int64
-    DroppedEvents int64
+    DroppedEvt    int64
 }
 
 func (s *Server) Metrics() Metrics

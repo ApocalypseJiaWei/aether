@@ -75,4 +75,4 @@ inbound: playback 6e58...: command rejected: -ERR FILE NOT FOUND
 
 - 无 TLS（v1.3.0）；
 - 事件通道满时丢最旧（需要完整事件流的应用请把 `Events()` 读干净）；
-- 等待 `v1.2.2` 补的事件优先级/过滤能力。
+- 事件优先级已在 v1.3.1 提供（`Config.CriticalEvents`）。

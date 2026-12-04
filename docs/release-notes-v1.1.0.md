@@ -1,6 +1,6 @@
 # Release Notes — v1.1.0（多节点 Cluster）
 
-> 状态：**待合并**。合并 + 打 tag 后正式发布。
+> 状态：**已发布**（tag `v1.1.0`，2026-12-03）。
 > 设计文档：[docs/design/cluster-v1.1.md](design/cluster-v1.1.md)
 > API 复核：[reports/cluster-api-review-v1.1.0.md](../reports/cluster-api-review-v1.1.0.md)
 

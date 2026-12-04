@@ -31,8 +31,9 @@ go test ./esl/ -run TestPoolStatsSplitsPlanes -v
 
 ## Note for consumers
 
-If you worked around this by deriving the event-plane size from config (as
-Jarvis-gin did), you can now read `Stats().ReadyEventConns` directly.
+If you worked around this by deriving the event-plane size from config (as at
+least one downstream service did), you can now read
+`Stats().ReadyEventConns` directly.
 
 `WaitReady` still only guarantees "at least one command connection + the event
 plane usable" — the remaining connections are dialled asynchronously, so assert
