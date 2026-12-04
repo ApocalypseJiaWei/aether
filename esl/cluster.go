@@ -6,10 +6,13 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/ApocalypseJiaWei/aether/transport"
 )
 
 // Node describes one FreeSWITCH node in a Cluster.
@@ -23,6 +26,14 @@ type Node struct {
 	Zone     string     // optional, attached to logs and stats (no routing semantics in v1.1)
 	Routes   []string   // trunks this node has; empty means "unrestricted"
 	Pool     PoolConfig // per-node pool settings
+
+	// Weight biases placement. Default 1; values <= 0 are treated as 1.
+	//
+	// It affects RoundRobin (smooth weighted round robin: heavy nodes get
+	// proportionally more calls without bursts) and LeastActive (a heavier node
+	// looks idle at the same call count). Priority and HashKey ignore it —
+	// weighting a hash would remap keys and move live sessions.
+	Weight int
 }
 
 // ClusterConfig configures a multi-node Cluster.
@@ -38,6 +49,18 @@ type ClusterConfig struct {
 	DisableHealthCheck bool
 	RouteRules         []RouteRule // destination prefix -> route (used by Originate)
 	Logger             Logger      // optional
+
+	// Events, when non-empty, makes the cluster open one dedicated observer
+	// connection per node and stream every event it sees, tagged with the node
+	// name. Empty (the default) costs no extra connection.
+	Events []string
+
+	// EventBuffer is the buffer of the aggregated stream. Default 1024.
+	EventBuffer int
+
+	// OnNodeDown is called with the UUIDs that were in flight on a node when it
+	// was demoted. It runs on the health-check goroutine and must not block.
+	OnNodeDown func(node string, lostUUIDs []string)
 }
 
 const (
@@ -74,6 +97,14 @@ type clusterNode struct {
 
 	placements atomic.Int64
 
+	// inflight is the cluster's own accounting: node -> call UUIDs it handed
+	// out. Only calls created through Cluster are tracked; calls that arrive
+	// from outside (inbound through Kamailio) are not visible here.
+	inflight map[string]map[string]struct{}
+	// lost holds UUIDs that were in flight on a node when it was demoted, per
+	// node, until AckLost is called.
+	lost map[string][]string
+
 	// observedRoutes is what the switch reported, vs cfg.Routes (declared).
 	// A mismatch is a warning, never a routing input.
 	observedRoutes []string
@@ -93,6 +124,16 @@ type Cluster struct {
 	cfg   ClusterConfig
 	nodes []*clusterNode
 	log   Logger
+
+	// 集群级事件流（G1）：每个节点一条观察连接，事件打上节点名后汇聚。
+	// Events 未配置时 fanout/observers 均为 nil，零开销。
+	fanout    *eventFanout
+	observers []*observer
+	eventCh   chan NodeEvent
+
+	// 在途通话记账（G3）：node -> uuid 集合；节点判死时整体移到 lost。
+	inflight map[string]map[string]struct{}
+	lost     map[string][]string
 
 	cursor atomic.Uint64
 
@@ -192,6 +233,7 @@ func newCluster(ctx context.Context, cfg ClusterConfig, newPool func(context.Con
 		c.wg.Add(1)
 		go c.healthLoop()
 	}
+	c.startObservers()
 	return c, nil
 }
 
@@ -330,7 +372,30 @@ func (c *Cluster) acquireOnce(ctx context.Context, o callOptions, tried map[stri
 		return acquireResult{node: node, err: err}
 	}
 	node.placements.Add(1)
+	c.trackNewCall(node, call)
 	return acquireResult{call: call, node: node}
+}
+
+// trackNewCall attaches the cluster's accounting hooks to a freshly acquired
+// call: the UUID is recorded when the call binds one, and released on Close.
+func (c *Cluster) trackNewCall(node *clusterNode, call *Call) {
+	var mu sync.Mutex
+	var uuid string
+
+	call.onBind = func(u string) {
+		mu.Lock()
+		uuid = u
+		mu.Unlock()
+		c.trackCall(node.cfg.Name, u)
+	}
+	call.onClose = func() {
+		mu.Lock()
+		u := uuid
+		mu.Unlock()
+		if u != "" {
+			c.untrackCall(node.cfg.Name, u)
+		}
+	}
 }
 
 // closedErr returns ErrPoolClosed when the cluster is closed.
@@ -367,6 +432,7 @@ func (c *Cluster) pick(o callOptions, tried map[string]bool) (int, *clusterNode,
 			ready:     n.available && n.pool.Ready() && !n.draining && !tried[n.cfg.Name],
 			active:    st.CallsActive,
 			cap:       st.MaxCalls,
+			weight:    n.cfg.Weight,
 			fsVersion: st.FSVersion,
 		}
 	}
@@ -477,7 +543,7 @@ func (c *Cluster) healthLoop() {
 // package; it is safe to call concurrently with placement.
 func (c *Cluster) checkHealth() {
 	c.mu.Lock()
-	defer c.mu.Unlock()
+	var demoted []string
 	for _, n := range c.nodes {
 		if n.pool.Ready() {
 			if !n.available {
@@ -492,7 +558,15 @@ func (c *Cluster) checkHealth() {
 			n.available = false
 			c.logf("cluster: node=%s unhealthy (%d consecutive checks), pulled from rotation",
 				n.cfg.Name, n.unhealthy)
+			// 该节点上的在途通话随交换机一起没了：记为 lost 并通知
+			demoted = append(demoted, n.cfg.Name)
 		}
+	}
+	c.mu.Unlock()
+
+	// markNodeDown 自己会加锁，必须在解锁之后调用
+	for _, name := range demoted {
+		c.markNodeDown(name)
 	}
 }
 
@@ -594,7 +668,8 @@ func (c *Cluster) Close() error {
 	c.mu.Unlock()
 
 	c.cancel()
-	c.wg.Wait()
+	c.wg.Wait() // 观察者与健康巡检都在这里退出
+	c.closeObservers()
 	return c.closeNodes()
 }
 
@@ -610,6 +685,7 @@ func (c *Cluster) Shutdown(ctx context.Context) error {
 
 	c.cancel()
 	c.wg.Wait()
+	c.closeObservers()
 
 	var firstErr error
 	for _, n := range c.nodes {
@@ -679,4 +755,203 @@ func (c *Cluster) Stats() ClusterStats {
 	}
 	st.Ready = st.ReadyNodes > 0
 	return st
+}
+
+// ─── 集群级事件流（G1）──────────────────────────────────────────────────────
+
+// Events returns the aggregated, node-tagged event stream.
+//
+// It is non-nil only when ClusterConfig.Events is set; otherwise the channel is
+// closed immediately, so `for ev := range cluster.Events()` is safe either way.
+//
+// Slow consumers lose events from this stream (two-class drop: DTMF and hangup
+// survive, CHANNEL_STATE does not) but never delay a Call: call events travel on
+// their own connection.
+func (c *Cluster) Events() <-chan NodeEvent { return c.eventCh }
+
+// EventDropped reports how many ordinary events the aggregate stream dropped
+// because the consumer did not keep up, and how many critical ones were lost
+// (the latter should stay zero).
+func (c *Cluster) EventDropped() (normal, critical int64) {
+	if c.fanout == nil {
+		return 0, 0
+	}
+	return c.fanout.dropped.Load(), c.fanout.droppedCritical.Load()
+}
+
+// startObservers launches one observer connection per node when Events is set.
+func (c *Cluster) startObservers() {
+	if len(c.cfg.Events) == 0 {
+		return
+	}
+	c.fanout = newEventFanout(c.cfg.EventBuffer)
+	c.eventCh = c.fanout.out
+
+	for _, n := range c.nodes {
+		obs := &observer{
+			node:     n.cfg.Name,
+			addr:     n.cfg.Addr,
+			password: n.cfg.Password,
+			events:   c.cfg.Events,
+			logf:     c.logf,
+			push:     c.fanout.push,
+		}
+		c.observers = append(c.observers, obs)
+		c.wg.Add(1)
+		go func(o *observer) {
+			defer c.wg.Done()
+			o.run(c.ctx)
+		}(obs)
+	}
+}
+
+// closeObservers stops every observer and the aggregate stream.
+func (c *Cluster) closeObservers() {
+	if c.fanout == nil {
+		return
+	}
+	c.fanout.close()
+	close(c.eventCh)
+}
+
+// ObserversConnected reports how many node observers currently hold a
+// subscription. Useful to verify the aggregate stream is actually live.
+func (c *Cluster) ObserversConnected() int {
+	n := 0
+	for _, o := range c.observers {
+		if o.Connected() {
+			n++
+		}
+	}
+	return n
+}
+
+// ─── 在途通话记账（G3）──────────────────────────────────────────────────────
+
+// trackCall records a call the cluster just handed out.
+func (c *Cluster) trackCall(node, uuid string) {
+	if uuid == "" {
+		return
+	}
+	c.mu.Lock()
+	if c.inflight == nil {
+		c.inflight = make(map[string]map[string]struct{})
+	}
+	set := c.inflight[node]
+	if set == nil {
+		set = make(map[string]struct{})
+		c.inflight[node] = set
+	}
+	set[uuid] = struct{}{}
+	c.mu.Unlock()
+}
+
+// untrackCall removes a finished call.
+func (c *Cluster) untrackCall(node, uuid string) {
+	c.mu.Lock()
+	if set := c.inflight[node]; set != nil {
+		delete(set, uuid)
+		if len(set) == 0 {
+			delete(c.inflight, node)
+		}
+	}
+	c.mu.Unlock()
+}
+
+// CallsOn returns the UUIDs the cluster currently has in flight on a node.
+//
+// Only calls created through this Cluster are listed: calls that arrive from
+// outside (inbound through Kamailio) are not part of this accounting.
+func (c *Cluster) CallsOn(node string) []string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	set := c.inflight[node]
+	out := make([]string, 0, len(set))
+	for uuid := range set {
+		out = append(out, uuid)
+	}
+	return out
+}
+
+// Inflight returns a snapshot of every node's in-flight UUIDs.
+func (c *Cluster) Inflight() map[string][]string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	out := make(map[string][]string, len(c.inflight))
+	for node, set := range c.inflight {
+		uuids := make([]string, 0, len(set))
+		for uuid := range set {
+			uuids = append(uuids, uuid)
+		}
+		out[node] = uuids
+	}
+	return out
+}
+
+// AckLost returns and clears the UUIDs recorded as lost on a node.
+//
+// Calls are marked lost when the node is demoted while they were in flight;
+// FreeSWITCH does not migrate channels, so they are gone. Consume this to write
+// failure records for them.
+func (c *Cluster) AckLost(node string) []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	lost := c.lost[node]
+	delete(c.lost, node)
+	return lost
+}
+
+// markNodeDown moves a demoted node's in-flight calls into the lost set, calls
+// OnNodeDown and emits a synthetic AETHER_NODE_DOWN event.
+func (c *Cluster) markNodeDown(node string) {
+	c.mu.Lock()
+	lost := make([]string, 0, len(c.inflight[node]))
+	for uuid := range c.inflight[node] {
+		lost = append(lost, uuid)
+	}
+	delete(c.inflight, node)
+	if len(lost) > 0 {
+		if c.lost == nil {
+			c.lost = make(map[string][]string)
+		}
+		c.lost[node] = append(c.lost[node], lost...)
+	}
+	hook := c.cfg.OnNodeDown
+	c.mu.Unlock()
+
+	if c.fanout != nil {
+		ev := &Event{RawResponse: &transport.RawResponse{
+			ContentType: "text/event-plain",
+			Headers: map[string]string{
+				"Event-Name":   EventNodeDown,
+				"Node":         node,
+				"Lost-Count":   strconv.Itoa(len(lost)),
+				"Lost-UUIDs":   strings.Join(lost, ","),
+				"Content-Type": "text/event-plain",
+			},
+		}}
+		c.fanout.push(NodeEvent{Node: node, Event: ev})
+	}
+	if hook != nil && len(lost) > 0 {
+		hook(node, lost)
+	}
+}
+
+// WaitDrained blocks until the node has no in-flight calls in the cluster's own
+// accounting, or ctx expires.
+//
+// Use it during maintenance: Drain(node, true), WaitDrained, then upgrade.
+func (c *Cluster) WaitDrained(ctx context.Context, node string) error {
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if len(c.CallsOn(node)) == 0 {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
 }

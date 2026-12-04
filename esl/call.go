@@ -39,6 +39,11 @@ type Call struct {
 	pool   *Pool // nil if created directly via Conn
 	closed atomic.Bool
 	mu     sync.Mutex
+
+	// onBind / onClose 是集群记账用的内部钩子：Call 拿到 UUID 时登记，
+	// 关闭时注销。不导出，不影响公开 API。
+	onBind  func(uuid string)
+	onClose func()
 }
 
 // ─── Construction ──────────────────────────────────────────────────────────────
@@ -185,6 +190,9 @@ func (call *Call) bind(uuid string) {
 		call.unsub()
 	}
 	call.uuid = uuid
+	if call.onBind != nil {
+		call.onBind(uuid)
+	}
 
 	ch, unsub := call.eventSource().subscribe(uuid)
 	call.unsub = unsub
@@ -523,6 +531,10 @@ func (call *Call) Close() error {
 
 	call.cancel()
 	call.wg.Wait()
+
+	if call.onClose != nil {
+		call.onClose()
+	}
 
 	if call.unsub != nil {
 		call.unsub()

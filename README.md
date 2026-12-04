@@ -17,7 +17,8 @@ You write call logic; Aether owns the connection.
 
 | Aether 版本 | FreeSWITCH 版本 | Go | 已验证范围 |
 |---|---|---|---|
-| **v1.3.3**（最新） | **1.11.4** | 1.23 – 1.25 | 双节点 HA 环境实测：协议自检 9/9 + 集群 6/6（含不双呼）；排水语义修正 |
+| **v1.4.0**（最新） | **1.11.4** | 1.23 – 1.25 | 集群级事件流（双节点实测）+ 在途通话记账 + 节点权重 + WaitDrained；含 9/9 协议自检与 6/6 集群用例 |
+| v1.3.3 | **1.11.4** | 1.23 – 1.25 | 双节点 HA 环境实测：协议自检 9/9 + 集群 6/6（含不双呼）；排水语义修正 |
 | v1.3.2 | **1.11.4** | 1.23 – 1.25 | 双节点 HA 环境实测：协议自检 9/9 + 集群 6/6（含不双呼） |
 | v1.3.2 | **1.11.1** | 1.23 – 1.25 | 滚动升级（Drain/NodesInfo/WithMinFSVersion）+ 新构建体检脚本 + esl 线级断言（esl 81.0% / inbound 91.5%） |
 | v1.3.1 | **1.11.1** | 1.23 – 1.25 | Inbound 事件优先级 + 真机 8 项 + TLS 真机 + 1000 合成并发 + 30 分钟长稳 + 双节点 Cluster 6 例 + v1.0.x 25 例回归 |
@@ -298,6 +299,37 @@ Notes from the lab that matter in production:
   arrives; FreeSWITCH closes when it is done.
 - `MaxSessions` is背压: excess connections are closed so FreeSWITCH fails the
   call rather than the process growing without bound.
+
+### Cluster-wide events and in-flight accounting
+
+```go
+cluster, _ := esl.NewCluster(ctx, esl.ClusterConfig{
+    Nodes: []esl.Node{
+        {Name: "fs1", Addr: "10.0.0.11:8021", Password: pwd, Weight: 3},
+        {Name: "fs2", Addr: "10.0.0.12:8021", Password: pwd, Weight: 1},
+    },
+    Events: []string{"CHANNEL_CREATE", "CHANNEL_ANSWER", "DTMF", "CHANNEL_HANGUP_COMPLETE"},
+    OnNodeDown: func(node string, lost []string) {
+        // 这通电话随交换机一起没了，逐条写失败记录
+    },
+})
+
+for ev := range cluster.Events() {          // 每帧带来源节点
+    log.Printf("node=%s event=%s", ev.Node, ev.Event.Name())
+}
+
+cluster.CallsOn("fs1")      // 该节点上我发起的在途 UUID
+cluster.WaitDrained(ctx, "fs1")  // 维护窗口：等存量归零
+```
+
+`Cluster.Events()` is isolated from `Call.Events()`: a slow consumer of the
+aggregate stream loses events from *that* stream (DTMF and hangup are protected)
+and never delays a call. The stream costs one extra connection per node and
+nothing when `Events` is empty.
+
+`Node.Weight` biases `RoundRobin` (smooth weighted) and `LeastActive`; equal
+weights keep the previous placement sequence exactly. `Priority` and `HashKey`
+ignore it.
 
 ### Rolling upgrades
 

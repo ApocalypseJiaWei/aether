@@ -1,8 +1,6 @@
 # v1.4.0 设计稿（审核用）：集群级可观测 + 节点权重
 
-<!-- docs-check: proposed-api -->
-
-> 状态：**待审核**。审核通过后再开工，未定稿不写代码。
+> 状态：**已定稿并实现**（v1.4.0，2026-12-04）。审核结论记录在 §11。
 > 来源：HA 环境评估报告（[06-aether-ESL能力缺口.md]）中的 G1 / G3 / G2 / G4。
 > 基线：v1.3.3。
 
@@ -72,7 +70,7 @@ type ClusterConfig struct {
     EventBuffer int
 
     // OnNodeDown, when set, is called with the UUIDs that were in flight on a
-    // node when it was demoted (see G3). Optional.
+    // node when it was demoted (see G3); nil means no callback.
     OnNodeDown func(node string, lostUUIDs []string)
 }
 
@@ -133,8 +131,8 @@ func (c *Cluster) Inflight() map[string][]string   // 全集群快照
 2. 触发 `OnNodeDown(node, uuids)`（若配置）；
 3. 同时在 `Cluster.Events()` 里合成一条 `NodeDown` 事件（若 G1 开启）：
 
-```go
-// 合成事件，Node 填节点名，Event.Headers 里放 LostUUIDs（逗号分隔）与 Count
+```text
+// 合成事件，Node 填节点名，头里放 Lost-UUIDs（逗号分隔）与 Lost-Count
 Event-Name: AETHER_NODE_DOWN
 ```
 
@@ -211,14 +209,23 @@ func (c *Cluster) AckLost(node string) []string
 func (c *Cluster) WaitDrained(ctx context.Context, node string) error
 ```
 
-## 八、待你拍板的四个问题
+## 八、审核结论（已拍板）
 
-| # | 问题 | 选项 | 我的建议 |
-|---|---|---|---|
-| 1 | G1 实现路径 | A（Conn 内置 tap）/ **B（每节点观察连接）** | **B**：不碰热路径，且能看见非本进程发起的通话 |
-| 2 | 外部呼入是否纳入流失记账 | a 只记自己发起的 / b 额外提供 `Reconcile` | 先 **a**（v1.4.0），b 留到有真实需求 |
-| 3 | 事件订阅粒度 | 配置固定列表 / 支持运行时 `Cluster.Subscribe(ctx, events...)` 改订阅 | **先固定列表**（重启即生效），运行时可改留 v1.4.x |
-| 4 | `Weight` 对 `HashKey` | 不参与（建议）/ 参与（会破坏 key 稳定性） | **不参与** |
+| # | 问题 | 结论 |
+|---|---|---|
+| 1 | G1 实现路径 | **B（每节点观察连接）** —— 不碰 `Conn` 热路径，且能看见非本进程发起的通话 |
+| 2 | 外部呼入流失记账 | **只记自己发起的**；`Reconcile` 留到有真实需求 |
+| 3 | 事件订阅粒度 | **配置固定列表**；运行时改订阅留 v1.4.x |
+| 4 | `Weight` 对 `HashKey` | **不参与**（加权会重映射 key，移动在线会话） |
+
+### 实现时的两处范围调整（如实记录）
+
+1. **`Priority` 暂不使用权重**：设计要求"同优先级组内按权重分配"，但平滑加权需要
+   跨调用状态（current weight 数组），放在纯函数 `choosePlacementVersion` 里会破坏
+   它的可测试性。v1.4.0 只让权重影响 `RoundRobin` 与 `LeastActive`；`Priority`
+   组内仍按声明顺序，组内加权留后续小版本。
+2. **`Weight` 的平滑加权是"无状态"实现**：用 `((k+1)*w) mod total` 选最大者，
+   测试证明 3:1 权重下 400 次分配恰为 300/100，且不出现连续 4 个同节点。
 
 ## 九、测试计划
 
@@ -238,4 +245,4 @@ func (c *Cluster) WaitDrained(ctx context.Context, node string) error
 | P3 | G2（权重） | 中：必须证明"全 1 时序列不变" |
 | P4 | G4 + 真机验证 + 文档 | 低 |
 
-**版本**：v1.4.0（minor，全部新增）。若审核后只想先做 G1+G3，G2/G4 可推到 v1.4.1。
+**版本**：v1.4.0（minor，全部新增）。若审核后只想先做 G1+G3，G2/G4 可推到后续小版本。

@@ -10,6 +10,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Cluster node weights and consistent hashing for `HashKey` — v1.4.0.
 
+## [1.4.0] - 2026-12-04
+
+### Added
+
+- **Cluster-wide event stream (`Cluster.Events()`).** Set `ClusterConfig.Events`
+  and the cluster opens one dedicated observer connection per node, tagging every
+  event with its origin: what lands on fs2 is now visible even though this
+  process never created that call (inbound through Kamailio included).
+
+  The aggregate stream is isolated from call events: a slow cluster-wide consumer
+  drops from *that* stream (two-class: DTMF and hangup survive, CHANNEL_STATE
+  does not) and never delays a `Call`. Costs one extra TCP connection per node,
+  and nothing at all when `Events` is empty.
+
+- **In-flight accounting and lost calls (G3).** `Cluster.CallsOn(node)`,
+  `Cluster.Inflight()`, `Cluster.AckLost(node)`. When a node is demoted, its
+  in-flight UUIDs move to the lost set, `OnNodeDown(node, uuids)` fires and a
+  synthetic `AETHER_NODE_DOWN` event carries the count and the UUID list — so a
+  node failure can be written into failure records instead of being a number.
+
+  Accounting covers calls created through the cluster; calls arriving from
+  outside (inbound via Kamailio) are not in it.
+
+- **Node weights (`Node.Weight`).** Smooth weighted round robin for `RoundRobin`
+  and weighted watermarks for `LeastActive`. Equal weights keep the exact v1.3.3
+  placement sequence (a test enforces it). `Priority` and `HashKey` ignore the
+  weight: weighting a hash would remap keys and move live sessions.
+
+- **`Cluster.WaitDrained(ctx, node)`** — blocks until the node has no in-flight
+  calls, for maintenance windows.
+
+### Testing
+
+- Unit: fan-out priority and node tagging, accounting lifecycle, node-down →
+  lost + callback, `WaitDrained` (empty/timeout/recovered), weight
+  proportionality (3:1 → 300/100 over 400 picks, no run of 4) and the
+  equal-weight sequence assertion.
+- Live (HA environment, 2×FreeSWITCH 1.11.4): observers connect on both nodes and
+  `CHANNEL_CREATE` arrives tagged `fs-a` / `fs-b`.
+
 ## [1.3.3] - 2026-12-04
 
 ### Fixed
@@ -353,7 +393,8 @@ connection.
   disconnects.
 - Engineering reports: [reports/](reports/).
 
-[Unreleased]: https://github.com/ApocalypseJiaWei/aether/compare/v1.3.3...HEAD
+[Unreleased]: https://github.com/ApocalypseJiaWei/aether/compare/v1.4.0...HEAD
+[1.4.0]: https://github.com/ApocalypseJiaWei/aether/releases/tag/v1.4.0
 [1.3.3]: https://github.com/ApocalypseJiaWei/aether/releases/tag/v1.3.3
 [1.3.2]: https://github.com/ApocalypseJiaWei/aether/releases/tag/v1.3.2
 [1.3.1]: https://github.com/ApocalypseJiaWei/aether/releases/tag/v1.3.1

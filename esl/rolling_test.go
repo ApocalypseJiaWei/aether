@@ -14,20 +14,33 @@ type versionedPool struct {
 	version string
 	ready   bool
 	calls   int
+	conn    *Conn // 真实 Conn（基于假 transport），让 Call 能正常 Bind/Close
 }
 
 func newVersionedPool(version string) *versionedPool {
-	return &versionedPool{version: version, ready: true}
+	conn := NewConn(newCmdTransport(goodHandler))
+	return &versionedPool{version: version, ready: true, conn: conn}
 }
 
 func (p *versionedPool) NewCall(ctx context.Context) (*Call, error) {
 	p.mu.Lock()
 	p.calls++
 	p.mu.Unlock()
-	return &Call{}, nil
+	return p.conn.NewCall(ctx), nil
 }
 func (p *versionedPool) WaitReady(ctx context.Context) error { return nil }
-func (p *versionedPool) Ready() bool                         { return p.ready }
+func (p *versionedPool) Ready() bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.ready
+}
+
+// setReady 让测试安全地翻转就绪状态（健康巡检会并发读取）。
+func (p *versionedPool) setReady(v bool) {
+	p.mu.Lock()
+	p.ready = v
+	p.mu.Unlock()
+}
 func (p *versionedPool) Stats() PoolStats {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -300,8 +313,8 @@ func TestDrainingVsUnavailableErrors(t *testing.T) {
 	// 撤销排水、让池子不健康 → 应回到"不可用"语义
 	_ = c.Drain("fs-old", false)
 	_ = c.Drain("fs-new", false)
-	oldPool.ready = false
-	newPool.ready = false
+	oldPool.setReady(false)
+	newPool.setReady(false)
 
 	_, _, unavailableErr := c.NewCall(context.Background(), WithRoute("trunk-a"))
 	if !errors.Is(unavailableErr, ErrRouteUnavailable) {

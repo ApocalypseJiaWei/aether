@@ -82,6 +82,7 @@ type nodeView struct {
 	draining  bool // 被运维刻意移出派单（滚动升级/维护）
 	active    int64
 	cap       int
+	weight    int    // <=0 视为 1
 	fsVersion string // 短版本号（"1.11.1"）；探测失败为空
 }
 
@@ -106,7 +107,12 @@ func (n nodeView) watermark() float64 {
 	if n.cap <= 0 {
 		return 1
 	}
-	return float64(n.active) / float64(n.cap)
+	// 权重高的节点"看起来更闲"：同样 10 通电话，权重 2 的节点水位只有一半
+	w := n.weight
+	if w <= 0 {
+		w = 1
+	}
+	return float64(n.active) / float64(n.cap) / float64(w)
 }
 
 // choosePlacement selects a node. It is pure: the round-robin cursor comes in
@@ -188,8 +194,52 @@ func choosePlacementVersion(p Policy, nodes []nodeView, route, key, minVersion s
 		return eligible[0], next, nil
 
 	default: // RoundRobin
-		return eligible[cursor%uint64(len(eligible))], next, nil
+		// 全部权重为 1（默认）时保持 v1.3.3 的逐项序列：这是兼容性的硬要求。
+		allOne := true
+		for _, idx := range eligible {
+			if nodes[idx].weight > 1 {
+				allOne = false
+				break
+			}
+		}
+		if allOne {
+			return eligible[cursor%uint64(len(eligible))], next, nil
+		}
+		return smoothWeighted(eligible, nodes, cursor), next, nil
 	}
+}
+
+// smoothWeighted 是无状态的平滑加权轮询：
+//
+// 第 k 次选择时，取 score 最大的节点，score_i = ((k+1)*w_i) mod total。
+// 相比"按权重展开成 [A,A,A,B]"的朴素做法，它把 A 均匀铺开，不会出现
+// 连续三通都压在同一台。
+func smoothWeighted(eligible []int, nodes []nodeView, cursor uint64) int {
+	total := 0
+	for _, idx := range eligible {
+		w := nodes[idx].weight
+		if w <= 0 {
+			w = 1
+		}
+		total += w
+	}
+	if total <= 0 {
+		return eligible[cursor%uint64(len(eligible))]
+	}
+	bestIdx := eligible[0]
+	bestScore := -1
+	for _, idx := range eligible {
+		w := nodes[idx].weight
+		if w <= 0 {
+			w = 1
+		}
+		score := int((cursor + 1) * uint64(w) % uint64(total))
+		if score > bestScore {
+			bestScore = score
+			bestIdx = idx
+		}
+	}
+	return bestIdx
 }
 
 // allNodesDraining reports whether every healthy node carrying route is draining.
