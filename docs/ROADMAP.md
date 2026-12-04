@@ -283,6 +283,17 @@ aether/
 | v1.3.0 | 2026-12-03 | TLS 监听（`Config.TLS`）+ `Server.Metrics()` | [release notes](release-notes-v1.3.0.md) · [设计](design/inbound-v1.3.0.md) |
 | v1.3.1 | 2026-12-04 | 事件两级队列：高负载下不丢 DTMF/挂断 | [release notes](release-notes-v1.3.1.md) |
 
+## 按需能力（不排期）
+
+以下不做，除非出现真实需求。理由见 [RELEASE-PLAN §三](RELEASE-PLAN.md)。
+
+| 能力 | 为什么先不做 |
+|---|---|
+| `Priority` 组内按权重 | 主备语义下加权自相矛盾；要分流应该用 `RoundRobin` / `LeastActive`（已支持权重） |
+| 运行时改事件订阅 | 事件集合是"消费什么"的静态决策；改订阅需重连观察连接，收益低 |
+| `Reconcile` 外部呼入记账 | `Cluster.Events()` 已能看到非本进程发起的通话（实测：交换机侧 originate 的通话在事件流里出现，虽不在 `CallsOn` 账上） |
+| `HashKey` 一致性哈希 | 只在"节点集合频繁变动且不能接受 key 重映射"时才需要 |
+
 ## v1.2.0 — operational polish
 
 - Prometheus/OpenTelemetry exporter package (`esl/metrics`) for `PoolStats`.
