@@ -9,6 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Planned
 
 - Cluster node weights and consistent hashing for `HashKey` — v1.4.0.
+
+### Testing
+
+- `esl` 包的薄封装现在有**线级断言**（不依赖真实 FreeSWITCH）：`Answer` /
+  `Playback` / `Bridge` / `Set` / `RecordSession` / `Hangup` 的 `sendmsg` 头，
+  `api`/`bgapi` 的返回值处理，`filter`/`filter delete`，以及全部会议命令构造器。
+  包覆盖率 70.5% → 80.4%。
+- 会议命令语法被逐字钉死：`mute/unmute` 不带布尔参数、`ConferenceOriginate`
+  走 `bgapi originate ... &conference(...)`、构造器不自带结束空行（由传输层补）。
 - Inbound event replay for handlers that need a complete audit trail — v1.3.2.
 
 ## [1.3.1] - 2026-12-04
