@@ -330,7 +330,7 @@ func TestEventsDeliveredAndDropped(t *testing.T) {
 		}
 		// 只读 1 条，其余应被丢弃而不是卡住读循环
 		ev := <-c.Events()
-		if ev.Get("Event-Name") != "CHANNEL_ANSWER" {
+		if ev.Get("Event-Name") != "CHANNEL_STATE" {
 			got <- -2
 			return
 		}
@@ -347,9 +347,9 @@ func TestEventsDeliveredAndDropped(t *testing.T) {
 	}
 	fs.sendReply("+OK")
 
-	// 200 条事件，远超过缓冲区（64）
+	// 200 条普通事件（CHANNEL_STATE 非临界），远超过普通队列上限 64
 	for i := 0; i < 200; i++ {
-		fs.write([]byte(fmt.Sprintf("Event-Name: CHANNEL_ANSWER\nEvent-Sequence: %d\n\n", i)))
+		fs.write([]byte(fmt.Sprintf("Event-Name: CHANNEL_STATE\nEvent-Sequence: %d\n\n", i)))
 	}
 
 	select {

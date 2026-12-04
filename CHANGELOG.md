@@ -8,8 +8,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Planned
 
-- Inbound event filtering / priority (avoid dropping DTMF under load) — v1.3.1.
 - Cluster node weights and consistent hashing for `HashKey` — v1.4.0.
+- Inbound event replay for handlers that need a complete audit trail — v1.3.2.
+
+## [1.3.1] - 2026-12-04
+
+### Added
+
+- **Two-class event queue.** DTMF, `CHANNEL_ANSWER`, `CHANNEL_BRIDGE`,
+  `CHANNEL_HANGUP` and `CHANNEL_HANGUP_COMPLETE` now have their own budget
+  (256), so a burst of `CHANNEL_STATE` / `CHANNEL_EXECUTE` chatter can no longer
+  evict a digit or a hangup. Ordinary events keep the historical 64-slot
+  drop-oldest behaviour.
+- `Config.CriticalEvents` extends the critical set for application-specific
+  events.
+- `Call.DroppedCritical()` counts discarded critical events — it should stay at
+  zero, and a non-zero value means the handler stopped reading.
+
+### Fixed
+
+- **Events queued at hangup were lost.** When the queue closed, the frame that
+  was already popped and being delivered was dropped, which is exactly where
+  `CHANNEL_HANGUP_COMPLETE` sits. Closing now flushes the in-flight frame plus
+  the backlog, bounded by a short grace period so a missing reader cannot hang
+  shutdown.
+
+### Testing
+
+- Regression test for the in-flight frame loss; a flood of 500 ordinary events
+  no longer buries a DTMF; custom critical events survive a backlog; the event
+  channel still closes on `Call.Close()`.
+- `inbound` coverage 90.9% → 91.5%; live suite (8 assertions incl. the hangup
+  tail) green.
+
 
 ## [1.3.0] - 2026-12-03
 
@@ -271,7 +302,8 @@ connection.
   disconnects.
 - Engineering reports: [reports/](reports/).
 
-[Unreleased]: https://github.com/ApocalypseJiaWei/aether/compare/v1.3.0...HEAD
+[Unreleased]: https://github.com/ApocalypseJiaWei/aether/compare/v1.3.1...HEAD
+[1.3.1]: https://github.com/ApocalypseJiaWei/aether/releases/tag/v1.3.1
 [1.3.0]: https://github.com/ApocalypseJiaWei/aether/releases/tag/v1.3.0
 [1.2.1]: https://github.com/ApocalypseJiaWei/aether/releases/tag/v1.2.1
 [1.2.0]: https://github.com/ApocalypseJiaWei/aether/releases/tag/v1.2.0

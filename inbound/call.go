@@ -34,6 +34,7 @@ type Call struct {
 	data *ChannelData
 	sess *session
 
+	queue   *eventQueue
 	events  chan *Frame
 	dropped atomic.Int64
 
@@ -141,7 +142,7 @@ func (s *session) awaitReply(ctx context.Context) error {
 
 // readLoop is the single consumer of the socket: replies go to senders, events
 // go to the handler, and a disconnect notice ends the session.
-func (s *session) readLoop(events chan *Frame, dropped *atomic.Int64) {
+func (s *session) readLoop(queue *eventQueue) {
 	for {
 		f, err := readFrame(s.r)
 		if err != nil {
@@ -153,27 +154,15 @@ func (s *session) readLoop(events chan *Frame, dropped *atomic.Int64) {
 			select {
 			case s.replies <- f:
 			default:
-				// 没有等待者：说明是无人认领的回复，丢弃而不是阻塞读循环
-				dropped.Add(1)
+				// 没有等待者：无人认领的回复，丢弃而不是阻塞读循环
+				queue.dropped.Add(1)
 			}
 		case "text/disconnect-notice":
 			s.close()
 			return
 		default:
-			select {
-			case events <- f:
-			default:
-				// 处理器不读事件时丢最旧的，绝不拖住读循环
-				select {
-				case <-events:
-				default:
-				}
-				dropped.Add(1)
-				select {
-				case events <- f:
-				default:
-				}
-			}
+			// queue.push 不阻塞：读循环必须一直消费 socket，否则整通电话卡住
+			queue.push(f)
 		}
 	}
 }
@@ -235,12 +224,21 @@ func (c *Call) Headers() map[string]string {
 }
 
 // Events delivers this channel's events once the handler subscribes with
-// Subscribe. The channel is advisory: when it is full the oldest event is
-// dropped and counted in Dropped().
+// Subscribe.
+//
+// The queue is two-class: DTMF, answer, bridge and hangup events have their own
+// budget, so a burst of CHANNEL_STATE / execute chatter cannot push a digit or
+// a hangup out of the queue. Ordinary events are dropped oldest-first when the
+// handler falls behind; Dropped / DroppedCritical report both.
 func (c *Call) Events() <-chan *Frame { return c.events }
 
-// Dropped counts events discarded because the handler did not keep up.
-func (c *Call) Dropped() int64 { return c.dropped.Load() }
+// Dropped counts ordinary events discarded because the handler did not keep up.
+func (c *Call) Dropped() int64 { return c.queue.dropped.Load() }
+
+// DroppedCritical counts discarded critical events (DTMF, answer, bridge,
+// hangup). It should stay zero: a non-zero value means the handler stopped
+// reading for a long time.
+func (c *Call) DroppedCritical() int64 { return c.queue.droppedCritical.Load() }
 
 // Subscribe asks FreeSWITCH to stream this channel's events over the socket.
 func (c *Call) Subscribe(ctx context.Context) error {
@@ -341,7 +339,7 @@ func (c *Call) Close() error {
 	c.closeOnce.Do(func() {
 		c.closed.Store(true)
 		c.sess.close()
-		close(c.events)
+		c.queue.close() // runner 负责关闭 c.events
 	})
 	return nil
 }
@@ -388,8 +386,10 @@ func (srv *Server) serveSession(ctx context.Context, conn net.Conn) {
 	// 握手完成后取消读超时：通话期间空闲是正常的，靠 SessionTimeout 兜底
 	_ = conn.SetReadDeadline(time.Time{})
 
-	call := &Call{data: data, sess: s, events: make(chan *Frame, eventBuffer)}
-	go s.readLoop(call.events, &call.dropped)
+	queue := newEventQueue(cfg.CriticalEvents)
+	call := &Call{data: data, sess: s, queue: queue, events: make(chan *Frame)}
+	go queue.run(call.events)
+	go s.readLoop(queue)
 
 	// 对端断开或会话超时都要关闭 Call，让处理器及时感知：
 	// 否则一个卡住的处理器会一直占着 MaxSessions 的名额。

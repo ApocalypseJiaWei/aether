@@ -13,12 +13,15 @@ func newTestCall(t *testing.T) (*Call, *fakeFS) {
 	t.Helper()
 	a, b := tcpPair(t)
 	fs := newFakeFS(t, b)
+	q := newEventQueue(nil)
 	c := &Call{
 		data:   &ChannelData{UUID: "uuid-1", CallerID: "1001", CalleeID: "2002", Context: "public"},
 		sess:   newSession(a),
-		events: make(chan *Frame, eventBuffer),
+		queue:  q,
+		events: make(chan *Frame),
 	}
-	go c.sess.readLoop(c.events, &c.dropped)
+	go q.run(c.events)
+	go c.sess.readLoop(q)
 	t.Cleanup(func() { c.Close() })
 	return c, fs
 }

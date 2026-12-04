@@ -41,6 +41,11 @@ type Config struct {
 	// TLSHandshakeTimeout bounds one TLS handshake. Default 10s.
 	TLSHandshakeTimeout time.Duration
 
+	// CriticalEvents adds event names to the critical set that is protected from
+	// being evicted by ordinary chatter. DTMF, CHANNEL_ANSWER, CHANNEL_BRIDGE,
+	// CHANNEL_HANGUP and CHANNEL_HANGUP_COMPLETE are always critical.
+	CriticalEvents []string
+
 	// Handler is called once per call, on its own goroutine. Returning from it
 	// closes the call.
 	Handler func(ctx context.Context, call *Call)

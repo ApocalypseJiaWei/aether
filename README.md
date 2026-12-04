@@ -17,7 +17,8 @@ You write call logic; Aether owns the connection.
 
 | Aether 版本 | FreeSWITCH 版本 | Go | 已验证范围 |
 |---|---|---|---|
-| **v1.3.0**（最新） | **1.11.1** | 1.23 – 1.25 | Inbound TLS 真机（含负向）+ 明文回归 + 1000 合成并发 + 30 分钟长稳 + 双节点 Cluster 6 例 + v1.0.x 25 例回归 |
+| **v1.3.1**（最新） | **1.11.1** | 1.23 – 1.25 | Inbound 事件优先级 + 真机 8 项 + TLS 真机 + 1000 合成并发 + 30 分钟长稳 + 双节点 Cluster 6 例 + v1.0.x 25 例回归 |
+| v1.3.0 | **1.11.1** | 1.23 – 1.25 | Inbound TLS 真机（含负向）+ 明文回归 + 1000 合成并发 + 30 分钟长稳 + 双节点 Cluster 6 例 + v1.0.x 25 例回归 |
 | v1.2.1 | **1.11.1** | 1.23 – 1.25 | Inbound 真机 8 项 + 200 真实并发/1000 合成并发 + 30 分钟长稳 + 双节点 Cluster 6 例 + v1.0.x 25 例回归 |
 | v1.2.0 | **1.11.1** | 1.23 – 1.25 | Inbound 真机 8 项 + 50 并发压测 + 双节点 Cluster 6 例 + v1.0.x 25 例回归 + 兼容性自检 9/9 |
 | v1.1.0 | **1.11.1** | 1.23 – 1.25 | 双节点 Cluster 6 例（含不双呼）+ v1.0.x 单池 25 例回归 + 兼容性自检 9/9 |
@@ -238,6 +239,21 @@ Two valid setups:
 
 A plaintext client hitting a TLS listener is rejected and counted in
 `Stats().TLSFailures`.
+
+### Events
+
+`c.Subscribe(ctx)` streams the channel's events. The queue is **two-class**:
+DTMF, answer, bridge and hangup events are protected, so a burst of chatter
+cannot evict a digit or a hangup:
+
+| Class | Budget | On overflow |
+|---|---|---|
+| critical (`DTMF`, `CHANNEL_ANSWER`, `CHANNEL_BRIDGE`, `CHANNEL_HANGUP`, `CHANNEL_HANGUP_COMPLETE`) | 256 | drop oldest critical, counted in `DroppedCritical()` |
+| everything else | 64 | drop oldest, counted in `Dropped()` |
+
+`Config.CriticalEvents` adds your own event names to the critical set. Both
+counters should be zero in a healthy deployment; `DroppedCritical() > 0` means
+the handler stopped reading for a long time.
 
 ### Metrics
 
