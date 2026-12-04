@@ -17,7 +17,8 @@ You write call logic; Aether owns the connection.
 
 | Aether 版本 | FreeSWITCH 版本 | Go | 已验证范围 |
 |---|---|---|---|
-| **v1.3.2**（最新） | **1.11.1** | 1.23 – 1.25 | 滚动升级（Drain/NodesInfo/WithMinFSVersion）+ 新构建体检脚本 + esl 线级断言（esl 81.0% / inbound 91.5%） |
+| **v1.3.2**（最新） | **1.11.4** | 1.23 – 1.25 | 双节点 HA 环境实测：协议自检 9/9 + 集群 6/6（含不双呼） |
+| v1.3.2 | **1.11.1** | 1.23 – 1.25 | 滚动升级（Drain/NodesInfo/WithMinFSVersion）+ 新构建体检脚本 + esl 线级断言（esl 81.0% / inbound 91.5%） |
 | v1.3.1 | **1.11.1** | 1.23 – 1.25 | Inbound 事件优先级 + 真机 8 项 + TLS 真机 + 1000 合成并发 + 30 分钟长稳 + 双节点 Cluster 6 例 + v1.0.x 25 例回归 |
 | v1.3.0 | **1.11.1** | 1.23 – 1.25 | Inbound TLS 真机（含负向）+ 明文回归 + 1000 合成并发 + 30 分钟长稳 + 双节点 Cluster 6 例 + v1.0.x 25 例回归 |
 | v1.2.1 | **1.11.1** | 1.23 – 1.25 | Inbound 真机 8 项 + 200 真实并发/1000 合成并发 + 30 分钟长稳 + 双节点 Cluster 6 例 + v1.0.x 25 例回归 |
