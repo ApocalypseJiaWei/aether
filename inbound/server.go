@@ -2,6 +2,7 @@ package inbound
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -28,6 +29,18 @@ type Config struct {
 	// ReadTimeout bounds the "connect" handshake. Default 10s.
 	ReadTimeout time.Duration
 
+	// TLS, when non-nil, makes the server listen with TLS. Certificates must be
+	// supplied here (Certificates or GetCertificate): the library never touches
+	// disk. A nil value keeps the plaintext listener.
+	//
+	// Note the encryption boundary: FreeSWITCH's `socket` application is plain
+	// TCP only, so a TLS-terminating proxy (stunnel) usually sits in front, and
+	// turning this on requires that proxy to speak TLS to us.
+	TLS *tls.Config
+
+	// TLSHandshakeTimeout bounds one TLS handshake. Default 10s.
+	TLSHandshakeTimeout time.Duration
+
 	// Handler is called once per call, on its own goroutine. Returning from it
 	// closes the call.
 	Handler func(ctx context.Context, call *Call)
@@ -43,13 +56,18 @@ type Logger interface {
 
 // Stats is a server snapshot.
 type Stats struct {
-	Accepted   int64 // connections accepted
-	Active     int64 // calls being handled right now
-	Rejected   int64 // refused because MaxSessions was reached
-	Handshake  int64 // handshake failures
-	Completed  int64 // sessions that finished normally
-	DroppedEvt int64 // events dropped because handlers did not read them
+	Accepted    int64 // TCP connections accepted
+	Active      int64 // calls being handled right now
+	Rejected    int64 // refused because MaxSessions was reached
+	Handshake   int64 // "connect" handshake failures
+	Completed   int64 // sessions that finished normally
+	DroppedEvt  int64 // events dropped because handlers did not read them
+	TLSFailures int64 // TLS handshakes that failed (bad client, wrong port, attack)
 }
+
+// Metrics is the metric surface: a stable name for collectors. It currently
+// equals Stats, so a field added to Stats shows up here too.
+type Metrics = Stats
 
 const defaultReadTimeout = 10 * time.Second
 
@@ -60,11 +78,12 @@ type Server struct {
 	ln     net.Listener
 	active atomic.Int64
 
-	accepted  atomic.Int64
-	rejected  atomic.Int64
-	handshake atomic.Int64
-	completed atomic.Int64
-	dropped   atomic.Int64
+	accepted    atomic.Int64
+	rejected    atomic.Int64
+	handshake   atomic.Int64
+	completed   atomic.Int64
+	dropped     atomic.Int64
+	tlsFailures atomic.Int64
 
 	closing  atomic.Bool
 	mu       sync.Mutex
@@ -86,6 +105,9 @@ func NewServer(cfg Config) (*Server, error) {
 	if cfg.ReadTimeout <= 0 {
 		cfg.ReadTimeout = defaultReadTimeout
 	}
+	if cfg.TLS != nil && cfg.TLSHandshakeTimeout <= 0 {
+		cfg.TLSHandshakeTimeout = defaultReadTimeout
+	}
 	return &Server{cfg: cfg, sessions: make(map[*Call]struct{})}, nil
 }
 
@@ -97,6 +119,10 @@ func (s *Server) Listen() error {
 	ln, err := net.Listen("tcp", s.cfg.Addr)
 	if err != nil {
 		return fmt.Errorf("inbound: listen %s: %w", s.cfg.Addr, err)
+	}
+	if s.cfg.TLS != nil {
+		// Clone 避免调用方后续修改配置时产生数据竞争
+		ln = tls.NewListener(ln, s.cfg.TLS.Clone())
 	}
 	s.ln = ln
 	return nil
@@ -163,14 +189,21 @@ func (s *Server) handle(ctx context.Context, conn net.Conn) {
 // Stats returns a snapshot.
 func (s *Server) Stats() Stats {
 	return Stats{
-		Accepted:   s.accepted.Load(),
-		Active:     s.active.Load(),
-		Rejected:   s.rejected.Load(),
-		Handshake:  s.handshake.Load(),
-		Completed:  s.completed.Load(),
-		DroppedEvt: s.dropped.Load(),
+		Accepted:    s.accepted.Load(),
+		Active:      s.active.Load(),
+		Rejected:    s.rejected.Load(),
+		Handshake:   s.handshake.Load(),
+		Completed:   s.completed.Load(),
+		DroppedEvt:  s.dropped.Load(),
+		TLSFailures: s.tlsFailures.Load(),
 	}
 }
+
+// Metrics is Stats under the name collectors can depend on.
+func (s *Server) Metrics() Metrics { return s.Stats() }
+
+// TLSEnabled reports whether the server listens with TLS.
+func (s *Server) TLSEnabled() bool { return s.cfg.TLS != nil }
 
 // Shutdown stops accepting and closes every live session, waiting for handlers
 // to return or ctx to expire.

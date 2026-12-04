@@ -17,7 +17,8 @@ You write call logic; Aether owns the connection.
 
 | Aether 版本 | FreeSWITCH 版本 | Go | 已验证范围 |
 |---|---|---|---|
-| **v1.2.1**（最新） | **1.11.1** | 1.23 – 1.25 | Inbound 真机 8 项 + 200 真实并发/1000 合成并发 + 30 分钟长稳 + 双节点 Cluster 6 例 + v1.0.x 25 例回归 |
+| **v1.3.0**（最新） | **1.11.1** | 1.23 – 1.25 | Inbound TLS 真机（含负向）+ 明文回归 + 1000 合成并发 + 30 分钟长稳 + 双节点 Cluster 6 例 + v1.0.x 25 例回归 |
+| v1.2.1 | **1.11.1** | 1.23 – 1.25 | Inbound 真机 8 项 + 200 真实并发/1000 合成并发 + 30 分钟长稳 + 双节点 Cluster 6 例 + v1.0.x 25 例回归 |
 | v1.2.0 | **1.11.1** | 1.23 – 1.25 | Inbound 真机 8 项 + 50 并发压测 + 双节点 Cluster 6 例 + v1.0.x 25 例回归 + 兼容性自检 9/9 |
 | v1.1.0 | **1.11.1** | 1.23 – 1.25 | 双节点 Cluster 6 例（含不双呼）+ v1.0.x 单池 25 例回归 + 兼容性自检 9/9 |
 | v1.0.1 | **1.11.1** | 1.23 – 1.25 | 25 个真机用例（含通话/桥接/录音/DTMF/拒接/断链恢复）+ 兼容性自检 9/9 |
@@ -206,6 +207,48 @@ _ = srv.Serve(ctx)
   </condition>
 </extension>
 ```
+
+### TLS
+
+The listener can terminate TLS itself:
+
+```go
+srv, _ := inbound.NewServer(inbound.Config{
+    Addr: ":8443",
+    TLS:  &tls.Config{Certificates: []tls.Certificate{cert}}, // never loaded from disk by the library
+    TLSHandshakeTimeout: 10 * time.Second,
+    Handler: handler,
+})
+```
+
+**Know where the encryption boundary is.** FreeSWITCH's `socket` application
+speaks plain TCP only, so in practice a TLS terminator sits in front and *it*
+talks TLS to aether:
+
+```
+FS ──plaintext──> stunnel ──TLS──> aether inbound
+```
+
+Two valid setups:
+
+| Topology | Config |
+|---|---|
+| stunnel terminates TLS (most common) | `TLS: nil`, listen on `127.0.0.1:18084`; stunnel listens publicly and proxies with TLS |
+| aether terminates TLS | `TLS: &tls.Config{...}`; something must convert FreeSWITCH's plaintext into TLS |
+
+A plaintext client hitting a TLS listener is rejected and counted in
+`Stats().TLSFailures`.
+
+### Metrics
+
+```go
+m := srv.Metrics() // Active, Accepted, Completed, Rejected, Handshake, DroppedEvt, TLSFailures
+```
+
+Pure values, no exporter dependency — bridge it to Prometheus/OpenTelemetry
+yourself. Two worth alerting on: `Rejected` rising (FreeSWITCH is being
+back-pressured) and `TLSFailures` rising (someone is hitting the TLS port with
+plaintext, or a proxy is misconfigured).
 
 ### Capacity
 

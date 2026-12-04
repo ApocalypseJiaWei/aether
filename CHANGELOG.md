@@ -8,8 +8,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Planned
 
-- TLS listener (`inbound.Config.TLS`) plus `Server.Metrics()` — v1.3.0.
-  See [docs/design/inbound-v1.2.1.md](docs/design/inbound-v1.2.1.md).
+- Inbound event filtering / priority (avoid dropping DTMF under load) — v1.3.1.
+- Cluster node weights and consistent hashing for `HashKey` — v1.4.0.
+
+## [1.3.0] - 2026-12-03
+
+### Added
+
+- **TLS listener.** `inbound.Config.TLS` plus `TLSHandshakeTimeout`; certificates
+  are supplied through `tls.Config` and the library never touches disk. A
+  plaintext client hitting the TLS port is rejected and counted in
+  `Stats().TLSFailures`, and the handshake has its own timeout so a silent peer
+  cannot pin a session slot.
+
+  The docs spell out the encryption boundary: FreeSWITCH's `socket` application
+  is plain TCP only, so a terminator (stunnel) usually fronts aether and speaks
+  TLS to it.
+
+- **`Server.Metrics()`** — one struct with `Active`, `Accepted`, `Completed`,
+  `Rejected`, `Handshake`, `DroppedEvt`, `TLSFailures`. Pure values; no exporter
+  dependency, consistent with `ClusterStats`.
+
+- `Server.TLSEnabled()`.
+
+### Testing
+
+- Unit tests generate a self-signed certificate in memory: a TLS call runs the
+  full protocol, a plaintext client is rejected and counted, and plaintext mode
+  is unchanged.
+- `scripts/inbound-tls-live.sh` — real FreeSWITCH call through
+  plaintext → proxy → **TLS** → aether, plus the negative probe.
 
 ## [1.2.1] - 2026-12-03
 
@@ -243,7 +271,8 @@ connection.
   disconnects.
 - Engineering reports: [reports/](reports/).
 
-[Unreleased]: https://github.com/ApocalypseJiaWei/aether/compare/v1.2.1...HEAD
+[Unreleased]: https://github.com/ApocalypseJiaWei/aether/compare/v1.3.0...HEAD
+[1.3.0]: https://github.com/ApocalypseJiaWei/aether/releases/tag/v1.3.0
 [1.2.1]: https://github.com/ApocalypseJiaWei/aether/releases/tag/v1.2.1
 [1.2.0]: https://github.com/ApocalypseJiaWei/aether/releases/tag/v1.2.0
 [1.1.0]: https://github.com/ApocalypseJiaWei/aether/releases/tag/v1.1.0

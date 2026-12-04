@@ -3,6 +3,7 @@ package inbound
 import (
 	"bufio"
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"net"
@@ -359,6 +360,18 @@ func (srv *Server) serveSession(ctx context.Context, conn net.Conn) {
 	cfg := srv.cfg
 	s := newSession(conn)
 	defer s.close()
+
+	// tls.Listener 的握手是惰性的（首次读写才发生），这里显式握手以便
+	// 统计失败并设超时：否则一个不说话的客户端能一直占着一个会话额度。
+	if tc, ok := conn.(*tls.Conn); ok {
+		_ = conn.SetDeadline(time.Now().Add(cfg.TLSHandshakeTimeout))
+		if err := tc.HandshakeContext(ctx); err != nil {
+			srv.tlsFailures.Add(1)
+			cfg.logf("inbound: TLS handshake failed from %s: %v", conn.RemoteAddr(), err)
+			return
+		}
+		_ = conn.SetDeadline(time.Time{})
+	}
 
 	if cfg.ReadTimeout > 0 {
 		_ = conn.SetReadDeadline(time.Now().Add(cfg.ReadTimeout))
