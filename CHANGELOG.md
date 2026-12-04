@@ -10,6 +10,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Cluster node weights and consistent hashing for `HashKey` — v1.4.0.
 
+## [1.3.3] - 2026-12-04
+
+### Fixed
+
+- **`Cluster.Ready()` reported true while every node was draining.** Draining is
+  a deliberate maintenance state, but `Ready()` only looked at health, so a
+  fully-drained cluster answered "ready" while every `NewCall` failed — the
+  dashboard said "all good" during exactly the window where it must not.
+  `Ready()` now means *can accept a call*.
+- **Draining was reported as a fault.** With every node drained, `NewCall`
+  returned `ErrRouteUnavailable (nodes with it are unavailable)`, which points a
+  responder at the wrong thing. It now returns the new **`ErrAllNodesDraining`**,
+  and the four failure modes are distinguishable: no node declares the route /
+  all nodes draining / version too old / nodes unhealthy.
+
+### Added
+
+- `Cluster.Healthy()` — "at least one switch is alive", ignoring draining.
+  `Healthy() && !Ready()` is the maintenance-window signature: everything up,
+  nothing being placed.
+
 ## [1.3.2] - 2026-12-04
 
 ### Added
@@ -332,7 +353,8 @@ connection.
   disconnects.
 - Engineering reports: [reports/](reports/).
 
-[Unreleased]: https://github.com/ApocalypseJiaWei/aether/compare/v1.3.2...HEAD
+[Unreleased]: https://github.com/ApocalypseJiaWei/aether/compare/v1.3.3...HEAD
+[1.3.3]: https://github.com/ApocalypseJiaWei/aether/releases/tag/v1.3.3
 [1.3.2]: https://github.com/ApocalypseJiaWei/aether/releases/tag/v1.3.2
 [1.3.1]: https://github.com/ApocalypseJiaWei/aether/releases/tag/v1.3.1
 [1.3.0]: https://github.com/ApocalypseJiaWei/aether/releases/tag/v1.3.0

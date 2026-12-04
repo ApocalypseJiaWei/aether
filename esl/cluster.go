@@ -223,8 +223,31 @@ func (c *Cluster) WaitReady(ctx context.Context) error {
 	}
 }
 
-// Ready reports whether at least one node is healthy.
+// Ready reports whether at least one node can accept a call right now.
+//
+// Draining nodes count as healthy but not ready: a cluster where every node is
+// drained answers false here, which is what a dashboard should show during a
+// maintenance window (switches up, but no traffic wanted). Use Healthy when you
+// need "the switches are alive" regardless of draining.
 func (c *Cluster) Ready() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if c.closed {
+		return false
+	}
+	for _, n := range c.nodes {
+		if n.available && !n.draining && n.pool.Ready() {
+			return true
+		}
+	}
+	return false
+}
+
+// Healthy reports whether at least one node is healthy, ignoring draining.
+//
+// Healthy() && !Ready() is the maintenance-window signature: everything is up,
+// nothing is being placed.
+func (c *Cluster) Healthy() bool {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	if c.closed {
@@ -338,7 +361,10 @@ func (c *Cluster) pick(o callOptions, tried map[string]bool) (int, *clusterNode,
 			routes: c.routesOfLocked(n.cfg.Name),
 			// 必须同时看池的实时就绪状态：available 只在健康巡检时更新，
 			// 巡检间隔内节点可能已经掉线，只看它会派单给死节点。
-			ready:     n.available && n.pool.Ready() && !tried[n.cfg.Name] && !n.draining,
+			healthy:  n.available && n.pool.Ready(),
+			draining: n.draining,
+			// ready = 可接单：健康、未排水、且本轮没试过
+			ready:     n.available && n.pool.Ready() && !n.draining && !tried[n.cfg.Name],
 			active:    st.CallsActive,
 			cap:       st.MaxCalls,
 			fsVersion: st.FSVersion,

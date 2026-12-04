@@ -77,7 +77,9 @@ func resolveRoute(rules []RouteRule, destination string) string {
 type nodeView struct {
 	name      string
 	routes    []string
-	ready     bool
+	ready     bool // 健康、未排水、且本轮未被尝试过（可接单）
+	healthy   bool // 健康即可，排水中的节点也算健康
+	draining  bool // 被运维刻意移出派单（滚动升级/维护）
 	active    int64
 	cap       int
 	fsVersion string // 短版本号（"1.11.1"）；探测失败为空
@@ -146,6 +148,10 @@ func choosePlacementVersion(p Policy, nodes []nodeView, route, key, minVersion s
 			if !anyNodeHasRoute(nodes, route) {
 				return -1, cursor, fmt.Errorf("%w (no node declares it)", ErrRouteUnavailable)
 			}
+			// 排水优先于"不可用"：节点是健康的，只是被刻意移出派单。
+			if allNodesDraining(nodes, route) {
+				return -1, cursor, ErrAllNodesDraining
+			}
 			if minVersion != "" && !anyNodeHasVersion(nodes, route, minVersion) {
 				return -1, cursor, fmt.Errorf("%w (need >= %s)", ErrVersionUnavailable, minVersion)
 			}
@@ -186,12 +192,30 @@ func choosePlacementVersion(p Policy, nodes []nodeView, route, key, minVersion s
 	}
 }
 
+// allNodesDraining reports whether every healthy node carrying route is draining.
+//
+// This is the maintenance-window case (all nodes drained): the switches are up,
+// so "unavailable" would be a misleading answer.
+func allNodesDraining(nodes []nodeView, route string) bool {
+	carrying := 0
+	for _, n := range nodes {
+		if !n.healthy || !n.hasRoute(route) {
+			continue
+		}
+		carrying++
+		if !n.draining {
+			return false
+		}
+	}
+	return carrying > 0
+}
+
 // anyNodeHasVersion reports whether any ready node carrying route also satisfies
 // the version constraint. It separates "no such route" from "route exists but
 // every node is too old".
 func anyNodeHasVersion(nodes []nodeView, route, minVersion string) bool {
 	for _, n := range nodes {
-		if !n.ready || !n.hasRoute(route) {
+		if !n.healthy || !n.hasRoute(route) {
 			continue
 		}
 		if compareFSVersion(n.fsVersion, minVersion) >= 0 {

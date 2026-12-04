@@ -16,6 +16,11 @@ var (
 	// keeps reconnecting in the background.
 	ErrUnavailable = errors.New("esl: FreeSWITCH unavailable (no healthy connection)")
 
+	// ErrAllNodesDraining means every healthy node carrying the route has been
+	// drained (rolling upgrade or maintenance). The switches are up; this is a
+	// deliberate state, not a fault — retry after undraining.
+	ErrAllNodesDraining = errors.New("esl: all nodes for this route are draining")
+
 	// ErrVersionUnavailable is returned when every node carrying the route runs
 	// an older FreeSWITCH than the call requires (WithMinFSVersion). During a
 	// rolling upgrade this means "the upgraded nodes are not ready yet" — the

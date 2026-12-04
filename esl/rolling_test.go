@@ -3,6 +3,7 @@ package esl
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 )
@@ -232,5 +233,81 @@ func TestNodesInfoReportsVersions(t *testing.T) {
 	}
 	if allNew {
 		t.Log("当前仍有旧版本节点（预期，测试里 oldPool 版本固定为 1.11.1）")
+	}
+}
+
+// TestAllDrainingSemantics 是 B1 的回归用例：
+// 全部节点排水时 Ready() 必须为 false（看板不能显示"Ready 但呼叫全失败"），
+// Healthy() 仍为 true（交换机是活的，只是不接单），且错误必须是 ErrAllNodesDraining
+// ——而不是把"排水"说成"不可用"。
+func TestAllDrainingSemantics(t *testing.T) {
+	c, _, _ := newMixedCluster(t)
+
+	if err := c.Drain("fs-old", true); err != nil {
+		t.Fatal(err)
+	}
+	// 只排水一个：仍可接单
+	if !c.Ready() {
+		t.Error("只排水一个节点时 Ready 应为 true")
+	}
+	if !c.Healthy() {
+		t.Error("Healthy 应为 true")
+	}
+
+	if err := c.Drain("fs-new", true); err != nil {
+		t.Fatal(err)
+	}
+
+	if c.Ready() {
+		t.Error("全部排水后 Ready 应为 false")
+	}
+	if !c.Healthy() {
+		t.Error("全部排水后 Healthy 仍应为 true（交换机是活的）")
+	}
+
+	_, _, err := c.NewCall(context.Background(), WithRoute("trunk-a"))
+	if !errors.Is(err, ErrAllNodesDraining) {
+		t.Fatalf("期望 ErrAllNodesDraining，得到 %v", err)
+	}
+	// 错误信息应说明这是排水（可恢复），而不是"不可用"（故障）
+	if !strings.Contains(err.Error(), "draining") {
+		t.Errorf("错误信息应提到 draining: %v", err)
+	}
+
+	// 放回一个节点即恢复
+	if err := c.Drain("fs-old", false); err != nil {
+		t.Fatal(err)
+	}
+	if !c.Ready() {
+		t.Error("放回节点后 Ready 应恢复")
+	}
+	if _, _, err := c.NewCall(context.Background(), WithRoute("trunk-a")); err != nil {
+		t.Errorf("放回后应能接单: %v", err)
+	}
+}
+
+// TestDrainingVsUnavailableErrors 确认排水与故障是两种可区分的错误。
+func TestDrainingVsUnavailableErrors(t *testing.T) {
+	c, oldPool, newPool := newMixedCluster(t)
+	_ = c.Drain("fs-old", true)
+	_ = c.Drain("fs-new", true)
+
+	_, _, drainingErr := c.NewCall(context.Background(), WithRoute("trunk-a"))
+	if !errors.Is(drainingErr, ErrAllNodesDraining) {
+		t.Fatalf("全部排水: %v", drainingErr)
+	}
+
+	// 撤销排水、让池子不健康 → 应回到"不可用"语义
+	_ = c.Drain("fs-old", false)
+	_ = c.Drain("fs-new", false)
+	oldPool.ready = false
+	newPool.ready = false
+
+	_, _, unavailableErr := c.NewCall(context.Background(), WithRoute("trunk-a"))
+	if !errors.Is(unavailableErr, ErrRouteUnavailable) {
+		t.Fatalf("节点不健康: %v", unavailableErr)
+	}
+	if errors.Is(unavailableErr, ErrAllNodesDraining) {
+		t.Error("故障不应被报成排水")
 	}
 }
