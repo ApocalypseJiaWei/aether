@@ -7,6 +7,59 @@
 > 兼容性自检全部通过）。1.10.x 及更早版本预期可用但**未在本版本实测**——请用
 > 第 4 节的自检命令确认后再上线。
 
+## 接入一个新的 FreeSWITCH 构建
+
+升级交换机前先跑体检，**不要靠读版本文档猜行为**：
+
+```bash
+FS_CONTAINER=your-new-fs scripts/fs-compat.sh
+```
+
+它会依次做完并给出结论：
+
+| 步骤 | 内容 |
+|---|---|
+| 0 | 打印 `api version`，取出短版本号（写进 README 适配表用） |
+| 1 | ESL 协议自检 9 项（`api`、`create_uuid`、`bgapi Job-UUID`、`event plain`、`show channels as json`、`-ERR`、头大小写…） |
+| 2 | 呼入真机 8 项（`connect` 首帧、`async full` 标志、事件流、DTMF、挂断尾事件） |
+
+任何一步失败都会打印完整日志并以非 0 退出。常见差异点已经写在脚本的结论里：
+`connect` 首帧字段、事件头位置（`text/event-plain` 的正文）、`async/full` 是否生效、
+挂断尾事件是否可达。
+
+## 滚动升级（集群内新旧版本并存）
+
+升级期间集群里会同时存在新旧构建，aether 提供三件工具：
+
+| 能力 | 用途 |
+|---|---|
+| `Cluster.Drain(name, true)` | 把节点移出派单，但保持连接与健康检查；在途通话正常结束 |
+| `Cluster.NodesInfo()` | 每节点 `FSVersion` / `Ready` / `Draining` / `Active`，用来确认升级是否完成 |
+| `WithMinFSVersion("1.12")` | 只把呼叫派给 >= 该版本的节点；没有满足条件的节点时返回 `ErrVersionUnavailable` |
+
+标准流程：
+
+```go
+// 1) 先排水，等在途通话结束
+_ = cluster.Drain("fs-a", true)
+
+// 2) 升级交换机，重启后等它重新健康
+//    （Drain 不影响健康检查，节点恢复后仍是 draining 状态）
+
+// 3) 确认版本已经变了再放回
+for _, n := range cluster.NodesInfo() {
+    if n.Name == "fs-a" && compareVersion(n.FSVersion, "1.12") >= 0 {
+        _ = cluster.Drain("fs-a", false)
+    }
+}
+
+// 4) 某个依赖新行为的呼叫可以提前只走新节点
+call, node, err := cluster.Originate(ctx, req, esl.WithMinFSVersion("1.12"))
+```
+
+注意：`WithMinFSVersion` 会**排除版本未知的节点**（探测失败的节点）。这是刻意的——
+宁可少一个候选，也不要把依赖新能力的呼叫派给一个版本不明的交换机。
+
 ## 1. 版本矩阵
 
 ### Aether × FreeSWITCH

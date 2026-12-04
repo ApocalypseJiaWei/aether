@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"hash/fnv"
+	"strconv"
 	"strings"
 )
 
@@ -74,11 +75,12 @@ func resolveRoute(rules []RouteRule, destination string) string {
 // nodeView is one node's placement-relevant state, captured as a value so
 // placement stays a pure function of its input.
 type nodeView struct {
-	name   string
-	routes []string
-	ready  bool
-	active int64
-	cap    int
+	name      string
+	routes    []string
+	ready     bool
+	active    int64
+	cap       int
+	fsVersion string // 短版本号（"1.11.1"）；探测失败为空
 }
 
 // hasRoute reports whether the node can carry route. A node that declares no
@@ -112,6 +114,15 @@ func (n nodeView) watermark() float64 {
 //   - ErrRouteUnavailable when route was requested and no eligible node has it;
 //   - ErrUnavailable when there are no eligible nodes at all.
 func choosePlacement(p Policy, nodes []nodeView, route, key string, cursor uint64) (int, uint64, error) {
+	return choosePlacementVersion(p, nodes, route, key, "", cursor)
+}
+
+// choosePlacementVersion 在 choosePlacement 基础上增加了最低 FreeSWITCH 版本约束。
+//
+// 滚动升级场景：集群里新旧版本并存，某些呼叫（比如依赖新版本才有的能力）
+// 必须只落在 >= minVersion 的节点上。版本未知的节点在设置约束时一律排除——
+// 宁可少一个候选，也不要赌它支持新能力。
+func choosePlacementVersion(p Policy, nodes []nodeView, route, key, minVersion string, cursor uint64) (int, uint64, error) {
 	eligible := make([]int, 0, len(nodes))
 	for i, n := range nodes {
 		if !n.ready || n.active >= int64(n.cap) {
@@ -120,15 +131,23 @@ func choosePlacement(p Policy, nodes []nodeView, route, key string, cursor uint6
 		if !n.hasRoute(route) {
 			continue
 		}
+		if minVersion != "" && compareFSVersion(n.fsVersion, minVersion) < 0 {
+			continue
+		}
 		eligible = append(eligible, i)
 	}
 
 	if len(eligible) == 0 {
 		if route != "" {
-			// 两种情况都返回 ErrRouteUnavailable（调用方处理方式相同：这条路由
-			// 现在走不了），但用不同的说明区分配置错误与故障
+			// 三种情况对调用方的处理方式不同，错误要能区分：
+			//   - 没有节点声明这条路由 → 配置错误
+			//   - 有节点但都不可用 → 故障
+			//   - 有节点但版本不够 → 滚动升级尚未完成
 			if !anyNodeHasRoute(nodes, route) {
 				return -1, cursor, fmt.Errorf("%w (no node declares it)", ErrRouteUnavailable)
+			}
+			if minVersion != "" && !anyNodeHasVersion(nodes, route, minVersion) {
+				return -1, cursor, fmt.Errorf("%w (need >= %s)", ErrVersionUnavailable, minVersion)
 			}
 			return -1, cursor, fmt.Errorf("%w (nodes with it are unavailable)", ErrRouteUnavailable)
 		}
@@ -165,6 +184,70 @@ func choosePlacement(p Policy, nodes []nodeView, route, key string, cursor uint6
 	default: // RoundRobin
 		return eligible[cursor%uint64(len(eligible))], next, nil
 	}
+}
+
+// anyNodeHasVersion reports whether any ready node carrying route also satisfies
+// the version constraint. It separates "no such route" from "route exists but
+// every node is too old".
+func anyNodeHasVersion(nodes []nodeView, route, minVersion string) bool {
+	for _, n := range nodes {
+		if !n.ready || !n.hasRoute(route) {
+			continue
+		}
+		if compareFSVersion(n.fsVersion, minVersion) >= 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// compareFSVersion compares two version strings ("1.11.1", "1.12",
+// "1.11.1-release+git~..."). It returns -1/0/1. An unparsable side counts as
+// older (-1), matching the "unknown version is excluded when a constraint is
+// set" policy.
+func compareFSVersion(a, b string) int {
+	pa, okA := parseVersionParts(a)
+	pb, okB := parseVersionParts(b)
+	if !okA || !okB {
+		return -1
+	}
+	for i := 0; i < 3; i++ {
+		if pa[i] != pb[i] {
+			if pa[i] < pb[i] {
+				return -1
+			}
+			return 1
+		}
+	}
+	return 0
+}
+
+// parseVersionParts extracts the leading numeric triple.
+func parseVersionParts(v string) ([3]int, bool) {
+	var out [3]int
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return out, false
+	}
+	// 去掉后缀（-release、+git~...），只保留数字与点
+	for i, r := range v {
+		if !(r >= '0' && r <= '9') && r != '.' {
+			v = v[:i]
+			break
+		}
+	}
+	parts := strings.Split(v, ".")
+	if len(parts) == 0 || parts[0] == "" {
+		return out, false
+	}
+	for i := 0; i < 3 && i < len(parts); i++ {
+		n, err := strconv.Atoi(parts[i])
+		if err != nil {
+			return out, false
+		}
+		out[i] = n
+	}
+	return out, true
 }
 
 // anyNodeHasRoute reports whether at least one node could serve route, even if

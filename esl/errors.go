@@ -16,6 +16,12 @@ var (
 	// keeps reconnecting in the background.
 	ErrUnavailable = errors.New("esl: FreeSWITCH unavailable (no healthy connection)")
 
+	// ErrVersionUnavailable is returned when every node carrying the route runs
+	// an older FreeSWITCH than the call requires (WithMinFSVersion). During a
+	// rolling upgrade this means "the upgraded nodes are not ready yet" — the
+	// call is not silently moved to an old node.
+	ErrVersionUnavailable = errors.New("esl: no node with the required FreeSWITCH version carries this route")
+
 	// ErrRouteUnavailable is returned when no ready node declares the route a
 	// call requires. It never falls back to a node without that route: sending
 	// a call out through the wrong trunk is worse than failing.

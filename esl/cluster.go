@@ -68,6 +68,9 @@ type clusterNode struct {
 	// it reaches UnhealthyAfter. Both are guarded by Cluster.mu.
 	unhealthy int
 	available bool
+	// draining nodes stay healthy but take no new calls: rolling upgrade
+	// (drain → upgrade the switch → undrain). Guarded by Cluster.mu.
+	draining bool
 
 	placements atomic.Int64
 
@@ -335,9 +338,10 @@ func (c *Cluster) pick(o callOptions, tried map[string]bool) (int, *clusterNode,
 			routes: c.routesOfLocked(n.cfg.Name),
 			// 必须同时看池的实时就绪状态：available 只在健康巡检时更新，
 			// 巡检间隔内节点可能已经掉线，只看它会派单给死节点。
-			ready:  n.available && n.pool.Ready() && !tried[n.cfg.Name],
-			active: st.CallsActive,
-			cap:    st.MaxCalls,
+			ready:     n.available && n.pool.Ready() && !tried[n.cfg.Name] && !n.draining,
+			active:    st.CallsActive,
+			cap:       st.MaxCalls,
+			fsVersion: st.FSVersion,
 		}
 	}
 	c.mu.RUnlock()
@@ -356,7 +360,7 @@ func (c *Cluster) pick(o callOptions, tried map[string]bool) (int, *clusterNode,
 		}
 	}
 
-	idx, cursor, err := choosePlacement(c.cfg.Policy, views, o.route, o.key, c.cursor.Load())
+	idx, cursor, err := choosePlacementVersion(c.cfg.Policy, views, o.route, o.key, o.minFSVersion, c.cursor.Load())
 	if err != nil {
 		return -1, nil, err
 	}
@@ -371,6 +375,61 @@ func (c *Cluster) routesOfLocked(name string) []string {
 		return rs.declared
 	}
 	return nil
+}
+
+// NodeInfo is a per-node snapshot, including the FreeSWITCH version the node
+// reports. Useful to verify a rolling upgrade finished (all nodes on the new
+// build) before switching traffic back.
+type NodeInfo struct {
+	Name      string
+	FSVersion string // short version ("1.12.0"); empty when the probe failed
+	Ready     bool
+	Draining  bool
+	Active    int64
+	Routes    []string
+}
+
+// NodesInfo returns a snapshot per configured node, in declaration order.
+func (c *Cluster) NodesInfo() []NodeInfo {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	out := make([]NodeInfo, 0, len(c.nodes))
+	for _, n := range c.nodes {
+		st := n.pool.Stats()
+		out = append(out, NodeInfo{
+			Name:      n.cfg.Name,
+			FSVersion: st.FSVersion,
+			Ready:     n.available && n.pool.Ready(),
+			Draining:  n.draining,
+			Active:    st.CallsActive,
+			Routes:    append([]string(nil), n.cfg.Routes...),
+		})
+	}
+	return out
+}
+
+// Drain marks a node as draining (true) or puts it back in rotation (false).
+//
+// Draining keeps the node connected and its health checks running, but no new
+// calls are placed on it — in-flight calls finish normally. That is the safe way
+// to upgrade a switch inside a live cluster:
+//
+//	cluster.Drain("fs-a", true)
+//	// upgrade fs-a, wait for it to come back
+//	cluster.Drain("fs-a", false)   // only after NodesInfo shows the new version
+func (c *Cluster) Drain(name string, draining bool) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	for _, n := range c.nodes {
+		if n.cfg.Name == name {
+			n.draining = draining
+			c.logf("esl: node %s draining=%v", name, draining)
+			return nil
+		}
+	}
+	return fmt.Errorf("esl: unknown node %q", name)
 }
 
 // healthLoop periodically demotes nodes that stop being ready.

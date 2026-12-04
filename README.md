@@ -17,7 +17,8 @@ You write call logic; Aether owns the connection.
 
 | Aether 版本 | FreeSWITCH 版本 | Go | 已验证范围 |
 |---|---|---|---|
-| **v1.3.1**（最新） | **1.11.1** | 1.23 – 1.25 | Inbound 事件优先级 + 真机 8 项 + TLS 真机 + 1000 合成并发 + 30 分钟长稳 + 双节点 Cluster 6 例 + v1.0.x 25 例回归 |
+| **v1.3.2**（最新） | **1.11.1** | 1.23 – 1.25 | 滚动升级（Drain/NodesInfo/WithMinFSVersion）+ 新构建体检脚本 + esl 线级断言（esl 81.0% / inbound 91.5%） |
+| v1.3.1 | **1.11.1** | 1.23 – 1.25 | Inbound 事件优先级 + 真机 8 项 + TLS 真机 + 1000 合成并发 + 30 分钟长稳 + 双节点 Cluster 6 例 + v1.0.x 25 例回归 |
 | v1.3.0 | **1.11.1** | 1.23 – 1.25 | Inbound TLS 真机（含负向）+ 明文回归 + 1000 合成并发 + 30 分钟长稳 + 双节点 Cluster 6 例 + v1.0.x 25 例回归 |
 | v1.2.1 | **1.11.1** | 1.23 – 1.25 | Inbound 真机 8 项 + 200 真实并发/1000 合成并发 + 30 分钟长稳 + 双节点 Cluster 6 例 + v1.0.x 25 例回归 |
 | v1.2.0 | **1.11.1** | 1.23 – 1.25 | Inbound 真机 8 项 + 50 并发压测 + 双节点 Cluster 6 例 + v1.0.x 25 例回归 + 兼容性自检 9/9 |
@@ -295,6 +296,33 @@ Notes from the lab that matter in production:
   arrives; FreeSWITCH closes when it is done.
 - `MaxSessions` is背压: excess connections are closed so FreeSWITCH fails the
   call rather than the process growing without bound.
+
+### Rolling upgrades
+
+A cluster can run mixed FreeSWITCH versions while you upgrade node by node:
+
+```go
+cluster.Drain("fs-a", true)                 // stop placing calls there
+// upgrade the switch, wait for it to be healthy again
+for _, n := range cluster.NodesInfo() {      // FSVersion/Ready/Draining/Active
+    if n.Name == "fs-a" && n.FSVersion >= "1.12" { cluster.Drain("fs-a", false) }
+}
+
+// calls that need new behaviour can be pinned to upgraded nodes meanwhile
+call, node, err := cluster.Originate(ctx, req, esl.WithMinFSVersion("1.12"))
+```
+
+`WithMinFSVersion` excludes nodes whose version could not be probed, and returns
+`ErrVersionUnavailable` rather than silently landing on an old build.
+
+Before upgrading a switch, run the compatibility harness against it:
+
+```bash
+FS_CONTAINER=your-new-fs scripts/fs-compat.sh
+```
+
+It probes the version, runs the 9 protocol checks and the 8 inbound assertions,
+then tells you whether the build is usable.
 
 ## Concepts
 

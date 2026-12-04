@@ -10,8 +10,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Cluster node weights and consistent hashing for `HashKey` — v1.4.0.
 
+## [1.3.2] - 2026-12-04
+
+### Added
+
+- **Rolling upgrades across mixed FreeSWITCH versions.** A cluster can now be
+  upgraded node by node while it keeps serving calls:
+
+  - `Cluster.Drain(name, draining)` takes a node out of placement while keeping
+    it connected and health-checked; in-flight calls finish normally.
+  - `Cluster.NodesInfo()` returns per-node `FSVersion`, `Ready`, `Draining`,
+    `Active` and `Routes` — the evidence that an upgrade actually landed.
+  - `WithMinFSVersion("1.12")` pins a call to nodes at or above a version and
+    returns `ErrVersionUnavailable` when none qualifies. Nodes whose version
+    could not be probed are excluded rather than assumed to be new enough.
+
+- `scripts/fs-compat.sh` — one command to qualify a new FreeSWITCH build:
+  version probe, 9 protocol checks, 8 inbound assertions, verdict and exit code.
+
 ### Testing
 
+- Version parsing/comparison (including full FreeSWITCH version strings and
+  unknown-version-as-older), mixed-cluster placement, drain semantics, and
+  `NodesInfo` reporting.
 - `esl` 包的薄封装现在有**线级断言**（不依赖真实 FreeSWITCH）：`Answer` /
   `Playback` / `Bridge` / `Set` / `RecordSession` / `Hangup` 的 `sendmsg` 头，
   `api`/`bgapi` 的返回值处理，`filter`/`filter delete`，以及全部会议命令构造器。
@@ -311,7 +332,8 @@ connection.
   disconnects.
 - Engineering reports: [reports/](reports/).
 
-[Unreleased]: https://github.com/ApocalypseJiaWei/aether/compare/v1.3.1...HEAD
+[Unreleased]: https://github.com/ApocalypseJiaWei/aether/compare/v1.3.2...HEAD
+[1.3.2]: https://github.com/ApocalypseJiaWei/aether/releases/tag/v1.3.2
 [1.3.1]: https://github.com/ApocalypseJiaWei/aether/releases/tag/v1.3.1
 [1.3.0]: https://github.com/ApocalypseJiaWei/aether/releases/tag/v1.3.0
 [1.2.1]: https://github.com/ApocalypseJiaWei/aether/releases/tag/v1.2.1
