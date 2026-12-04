@@ -43,10 +43,17 @@ for f in docs:
         if not (f.parent / target).resolve().exists():
             problems.append(f"[链接] {f.relative_to(root)} -> {target}")
 
+# 设计稿豁免：文件里出现 <!-- docs-check: proposed-api --> 时，
+# 视为"待实现的设计"，跳过 API 与版本检查（链接/脚本/私有信息仍然检查）。
+def is_proposal(path):
+    return "docs-check: proposed-api" in path.read_text(errors="ignore")
+
 # 2. 文档 go 代码块里的标识符
 NOISE = {"Background", "Cancel", "Context", "Minute", "Second", "Hour", "Fatal",
          "WARN", "Escape", "Printf", "Sprintf", "String", "Error", "OK", "JSON"}
 for f in docs:
+    if is_proposal(f):
+        continue
     for m in re.finditer(r'```go\n(.*?)```', f.read_text(), re.S):
         for ident in re.findall(r'\b([A-Z][A-Za-z0-9]{2,})\b', m.group(1)):
             if ident in NOISE or ident in api:
@@ -61,6 +68,8 @@ for f in docs:
 
 # 4. 版本号
 for f in docs:
+    if is_proposal(f):
+        continue
     for v in set(re.findall(r'\bv(\d+\.\d+\.\d+)\b', f.read_text())):
         if f"v{v}" in tags or v in PLANNED:
             continue
